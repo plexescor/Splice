@@ -1,0 +1,134 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include <vulkan/vulkan.h>
+
+#include "gfx/gpu_frame.hpp"
+#include "gfx/vulkan_context.hpp"
+
+namespace splice::gfx {
+
+struct TransformColorParams {
+    float pos_x = 0.0f;
+    float pos_y = 0.0f;
+    float scale_x = 1.0f;
+    float scale_y = 1.0f;
+    float rotation_rad = 0.0f;
+    float brightness = 0.0f;
+    float contrast = 1.0f;
+    float saturation = 1.0f;
+    uint32_t is_nv12 = 1;
+    uint32_t pad0 = 0;
+    uint32_t pad1 = 0;
+    uint32_t pad2 = 0;
+};
+static_assert(sizeof(TransformColorParams) == 48);
+
+enum class BlendMode : uint32_t {
+    Normal = 0,
+    Add = 1,
+    Multiply = 2,
+    Screen = 3,
+};
+
+struct CompositeParams {
+    float opacity = 1.0f;
+    uint32_t blend_mode = 0;
+    uint32_t pad0 = 0;
+    uint32_t pad1 = 0;
+};
+static_assert(sizeof(CompositeParams) == 16);
+
+// Unified-memory intermediate RGBA8 storage image (VMA HOST_VISIBLE | HOST_COHERENT,
+// preferring DEVICE_LOCAL Heap 1 with fallback to Heap 0).
+class RenderTarget {
+public:
+    RenderTarget() = default;
+    ~RenderTarget();
+
+    RenderTarget(const RenderTarget&) = delete;
+    RenderTarget& operator=(const RenderTarget&) = delete;
+    RenderTarget(RenderTarget&& other) noexcept;
+    RenderTarget& operator=(RenderTarget&& other) noexcept;
+
+    bool create(VulkanContext& vk, uint32_t width, uint32_t height, std::string* out_error = nullptr);
+    void destroy();
+
+    // Direct CPU readback from mapped linear memory (zero staging buffer!).
+    bool readback_rgba(std::vector<uint8_t>& out_rgba, std::string* out_error = nullptr) const;
+    // Direct CPU clear of mapped linear memory (e.g. clearing composite base).
+    void clear_cpu(uint8_t r, uint8_t g, uint8_t b, uint8_t a);
+
+    [[nodiscard]] bool is_valid() const noexcept { return image_ != VK_NULL_HANDLE; }
+    [[nodiscard]] VkImage image() const noexcept { return image_; }
+    [[nodiscard]] VkImageView view() const noexcept { return view_; }
+    [[nodiscard]] uint32_t width() const noexcept { return width_; }
+    [[nodiscard]] uint32_t height() const noexcept { return height_; }
+    [[nodiscard]] uint32_t memory_heap_index() const noexcept { return heap_index_; }
+    [[nodiscard]] uint32_t memory_type_index() const noexcept { return mem_type_index_; }
+    [[nodiscard]] uint64_t approx_bytes() const noexcept { return static_cast<uint64_t>(alloc_info_.size); }
+
+private:
+    VulkanContext* vk_ = nullptr;
+    VkImage image_ = VK_NULL_HANDLE;
+    VkImageView view_ = VK_NULL_HANDLE;
+    VmaAllocation allocation_ = nullptr;
+    VmaAllocationInfo alloc_info_{};
+    uint32_t width_ = 0;
+    uint32_t height_ = 0;
+    uint32_t mem_type_index_ = UINT32_MAX;
+    uint32_t heap_index_ = UINT32_MAX;
+};
+
+// Owns both compute pipelines:
+//   1. transform_color.comp (fused per-clip transform + color)
+//   2. composite.comp       (per-frame track compositor)
+class ComputePipeline {
+public:
+    ComputePipeline() = default;
+    ~ComputePipeline();
+
+    ComputePipeline(const ComputePipeline&) = delete;
+    ComputePipeline& operator=(const ComputePipeline&) = delete;
+
+    bool initialize(VulkanContext& vk, const std::string& shader_dir, std::string* out_error = nullptr);
+    void shutdown();
+
+    // Runs fused transform + color on src GpuFrame -> dst RenderTarget synchronously.
+    bool run_transform_color(const GpuFrame& src, const RenderTarget& dst,
+                             const TransformColorParams& params,
+                             std::string* out_error = nullptr);
+
+    // Blends layer onto base -> dst RenderTarget synchronously.
+    bool run_composite(const RenderTarget& base, const RenderTarget& layer,
+                       const RenderTarget& dst, const CompositeParams& params,
+                       std::string* out_error = nullptr);
+
+    // Transitions a RenderTarget from GENERAL to SHADER_READ_ONLY_OPTIMAL for ImGui::Image().
+    bool transition_for_sample(const RenderTarget& target) const;
+
+    [[nodiscard]] bool is_valid() const noexcept { return tc_pipeline_ != VK_NULL_HANDLE; }
+
+private:
+    bool create_shader_module(const std::string& path, VkShaderModule& out_module,
+                              std::string* out_error) const;
+    bool create_transform_color_pipeline(const std::string& spv_path, std::string* out_error);
+    bool create_composite_pipeline(const std::string& spv_path, std::string* out_error);
+
+    VulkanContext* vk_ = nullptr;
+    VkSampler linear_sampler_ = VK_NULL_HANDLE;
+    VkDescriptorPool desc_pool_ = VK_NULL_HANDLE;
+
+    VkDescriptorSetLayout tc_set_layout_ = VK_NULL_HANDLE;
+    VkPipelineLayout tc_pipeline_layout_ = VK_NULL_HANDLE;
+    VkPipeline tc_pipeline_ = VK_NULL_HANDLE;
+
+    VkDescriptorSetLayout comp_set_layout_ = VK_NULL_HANDLE;
+    VkPipelineLayout comp_pipeline_layout_ = VK_NULL_HANDLE;
+    VkPipeline comp_pipeline_ = VK_NULL_HANDLE;
+};
+
+} // namespace splice::gfx

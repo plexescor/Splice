@@ -1,0 +1,2176 @@
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <filesystem>
+#include <mutex>
+#include <print>
+#include <queue>
+#include <string>
+#include <vector>
+
+#include <SDL3/SDL.h>
+#include <imgui.h>
+#include <imgui_internal.h>
+
+extern "C" {
+#include <libavutil/frame.h>
+#include <libavutil/pixdesc.h>
+}
+
+#include "core/commands.hpp"
+#include "core/project_io.hpp"
+#include "core/settings.hpp"
+#include "core/timeline.hpp"
+#include "gfx/compute_pipeline.hpp"
+#include "gfx/gpu_frame.hpp"
+#include "gfx/gpu_frame_cache.hpp"
+#include "gfx/thumbnail_cache.hpp"
+#include "gfx/vulkan_context.hpp"
+#include "media/audio_player.hpp"
+#include "media/decoder.hpp"
+#include "media/encoder.hpp"
+#include "media/hwaccel.hpp"
+#include "ui/graph_editor.hpp"
+#include "ui/imgui_layer.hpp"
+#include "ui/keybindings.hpp"
+#include "ui/properties_panel.hpp"
+#include "ui/svg_icons.hpp"
+#include "ui/sysinfo_panel.hpp"
+#include "ui/timeline_panel.hpp"
+
+namespace {
+
+struct PendingImports {
+    std::mutex mutex;
+    std::queue<std::string> paths;
+
+    void push(const std::string& p) {
+        std::lock_guard<std::mutex> lock(mutex);
+        paths.push(p);
+    }
+
+    bool pop(std::string& out) {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (paths.empty()) return false;
+        out = std::move(paths.front());
+        paths.pop();
+        return true;
+    }
+};
+
+void SDLCALL on_file_dialog_result(void* userdata, const char* const* filelist, int /*filter*/) {
+    if (!userdata || !filelist) return;
+    auto* pending = static_cast<PendingImports*>(userdata);
+    for (int i = 0; filelist[i] != nullptr; ++i) {
+        pending->push(filelist[i]);
+    }
+}
+
+struct WindowDragState {
+    int bar_height = 28;
+    int left_reserved = 120;
+    int right_reserved = 156;
+};
+
+SDL_HitTestResult SDLCALL titlebar_hit_test(SDL_Window* win, const SDL_Point* area, void* data) {
+    auto* st = static_cast<WindowDragState*>(data);
+    int w = 0;
+    int h = 0;
+    SDL_GetWindowSize(win, &w, &h);
+    if (area->y >= 0 && area->y < st->bar_height &&
+        area->x > st->left_reserved && area->x < (w - st->right_reserved)) {
+        return SDL_HITTEST_DRAGGABLE;
+    }
+    return SDL_HITTEST_NORMAL;
+}
+
+double compute_psnr_rgba(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
+    if (a.size() != b.size() || a.empty()) return 0.0;
+    double mse = 0.0;
+    size_t count = 0;
+    for (size_t i = 0; i < a.size(); i += 4) {
+        for (int c = 0; c < 3; ++c) {
+            const double d = static_cast<double>(a[i + c]) - static_cast<double>(b[i + c]);
+            mse += d * d;
+            ++count;
+        }
+    }
+    mse /= static_cast<double>(count);
+    if (mse < 1e-9) return 99.0;
+    return 10.0 * std::log10((255.0 * 255.0) / mse);
+}
+
+int run_stage12_verify(const std::string& input_path,
+                       const std::string& hw_out,
+                       const std::string& sw_out,
+                       int num_frames,
+                       splice::media::ExportVideoCodec codec) {
+    std::println("\n=== Stage 12 Verification: VAAPI Hardware Encode vs Software Reference ===");
+
+    splice::gfx::VulkanContext vk;
+    if (!vk.initialize("Splice — Stage 12 Export Verify", 640, 360)) {
+        std::println(stderr, "Vulkan init failed: {}", vk.last_error());
+        return 1;
+    }
+
+    std::string err;
+    splice::gfx::ComputePipeline compute;
+    if (!compute.initialize(vk, SPLICE_SHADER_DIR, &err)) {
+        std::println(stderr, "ComputePipeline init failed: {}", err);
+        return 1;
+    }
+
+    splice::media::MediaDecoder decoder;
+    if (!decoder.open(input_path, true)) {
+        std::println(stderr, "Decoder open failed: {}", decoder.last_error());
+        return 1;
+    }
+
+    const int w = decoder.video_width();
+    const int h = decoder.video_height();
+    const int fps = 60;
+
+    splice::media::ExportConfig hw_cfg{};
+    hw_cfg.output_path = hw_out;
+    hw_cfg.width = w;
+    hw_cfg.height = h;
+    hw_cfg.fps = fps;
+    hw_cfg.codec = codec;
+    hw_cfg.prefer_vaapi = true;
+
+    splice::media::ExportConfig sw_cfg = hw_cfg;
+    sw_cfg.output_path = sw_out;
+    sw_cfg.prefer_vaapi = false;
+
+    splice::media::MediaEncoder hw_enc;
+    splice::media::MediaEncoder sw_enc;
+    if (!hw_enc.open(hw_cfg)) {
+        std::println(stderr, "HW encoder open failed: {}", hw_enc.last_error());
+        return 1;
+    }
+    if (!sw_enc.open(sw_cfg)) {
+        std::println(stderr, "SW encoder open failed: {}", sw_enc.last_error());
+        return 1;
+    }
+
+    splice::gfx::RenderTarget transformed, base, composited;
+    transformed.create(vk, static_cast<uint32_t>(w), static_cast<uint32_t>(h), &err);
+    base.create(vk, static_cast<uint32_t>(w), static_cast<uint32_t>(h), &err);
+    composited.create(vk, static_cast<uint32_t>(w), static_cast<uint32_t>(h), &err);
+    base.clear_cpu(0, 0, 0, 255);
+
+    decoder.seek_seconds(5.0, true, nullptr);
+    AVFrame* raw = av_frame_alloc();
+    std::vector<uint8_t> rgba;
+    int encoded = 0;
+
+    for (int i = 0; i < num_frames; ++i) {
+        splice::media::DecodedFrameInfo info{};
+        if (!decoder.decode_next_video_frame(raw, &info, false)) {
+            break;
+        }
+        splice::gfx::GpuFrame src;
+        bool ok = false;
+        if (raw->format == AV_PIX_FMT_VAAPI) {
+            ok = src.import_vaapi_frame_dmabuf(vk, raw, info.pts_seconds, &err);
+        } else {
+            VkResult vr = VK_SUCCESS;
+            ok = src.upload_cpu_frame_linear_mapped(vk, raw, info.pts_seconds, &vr, &err);
+        }
+        av_frame_unref(raw);
+        if (!ok) {
+            std::println(stderr, "Frame import failed at {}: {}", i, err);
+            break;
+        }
+
+        splice::gfx::TransformColorParams tc{};
+        splice::gfx::CompositeParams cp{};
+        compute.run_transform_color(src, transformed, tc, &err);
+        compute.run_composite(base, transformed, composited, cp, &err);
+
+        if (!composited.readback_rgba(rgba, &err)) {
+            std::println(stderr, "Readback failed: {}", err);
+            break;
+        }
+        hw_enc.encode_rgba_frame(rgba.data(), w * 4, i);
+        sw_enc.encode_rgba_frame(rgba.data(), w * 4, i);
+        ++encoded;
+    }
+    av_frame_free(&raw);
+
+    const double dur = static_cast<double>(encoded) / fps;
+    hw_enc.write_silent_audio_up_to(dur);
+    sw_enc.write_silent_audio_up_to(dur);
+
+    const std::string hw_name = hw_enc.video_encoder_name();
+    const std::string sw_name = sw_enc.video_encoder_name();
+    const auto hw_path = hw_enc.video_encode_path();
+    hw_enc.finalize();
+    sw_enc.finalize();
+
+    const auto hw_size = std::filesystem::file_size(hw_out);
+    const auto sw_size = std::filesystem::file_size(sw_out);
+    std::println("[stage12] Encoded {} frame(s) ({:.2f}s):", encoded, dur);
+    std::println("  HW: {} ({}) -> {} ({} bytes)",
+                 hw_name, splice::media::encode_path_name(hw_path), hw_out, hw_size);
+    std::println("  SW: {} (Software reference) -> {} ({} bytes)",
+                 sw_name, sw_out, sw_size);
+
+    // Compare first decoded frame of HW output vs SW output for PSNR
+    splice::media::MediaDecoder d_hw, d_sw;
+    if (d_hw.open(hw_out, false) && d_sw.open(sw_out, false)) {
+        AVFrame* f_hw = av_frame_alloc();
+        AVFrame* f_sw = av_frame_alloc();
+        if (d_hw.decode_next_video_frame(f_hw, nullptr, false) &&
+            d_sw.decode_next_video_frame(f_sw, nullptr, false)) {
+            splice::gfx::GpuFrame g_hw, g_sw;
+            VkResult vr = VK_SUCCESS;
+            g_hw.upload_cpu_frame_linear_mapped(vk, f_hw, 0.0, &vr, &err);
+            g_sw.upload_cpu_frame_linear_mapped(vk, f_sw, 0.0, &vr, &err);
+            std::vector<uint8_t> r_hw, r_sw;
+            g_hw.readback_to_rgba(vk, r_hw, &err);
+            g_sw.readback_to_rgba(vk, r_sw, &err);
+            const double psnr = compute_psnr_rgba(r_hw, r_sw);
+            std::println("[stage12] HW vs SW frame 0 PSNR: {:.2f} dB", psnr);
+        }
+        av_frame_free(&f_hw);
+        av_frame_free(&f_sw);
+    }
+
+    return 0;
+}
+
+int run_splice_app(const std::string& media_path, int max_frames) {
+    // Persistent application settings (splice_settings.cfg) — loaded early to restore window state.
+    splice::core::AppSettings settings;
+    splice::core::load_settings(settings);
+
+    splice::gfx::VulkanContext vk;
+    if (!vk.initialize("Splice — Video Editor",
+                       std::max(640, settings.win_w),
+                       std::max(400, settings.win_h))) {
+        std::println(stderr, "Vulkan init failed: {}", vk.last_error());
+        return 1;
+    }
+
+    // Borderless custom title bar with native Wayland drag area & window controls
+    WindowDragState drag_state{};
+    SDL_SetWindowBordered(vk.window(), false);
+    SDL_SetWindowHitTest(vk.window(), titlebar_hit_test, &drag_state);
+    if (settings.win_x >= 0 && settings.win_y >= 0) {
+        SDL_SetWindowPosition(vk.window(), settings.win_x, settings.win_y);
+    }
+    bool is_fullscreen = settings.win_fullscreen;
+    bool is_maximized = settings.win_maximized;
+    if (is_fullscreen) {
+        SDL_SetWindowFullscreen(vk.window(), true);
+    } else if (is_maximized) {
+        SDL_MaximizeWindow(vk.window());
+    }
+
+    std::string err;
+    splice::gfx::ComputePipeline compute;
+    if (!compute.initialize(vk, SPLICE_SHADER_DIR, &err)) {
+        std::println(stderr, "ComputePipeline init failed: {}", err);
+        return 1;
+    }
+
+    splice::ui::ImGuiLayer imgui;
+    if (!imgui.initialize(vk, &err)) {
+        std::println(stderr, "ImGuiLayer init failed: {}", err);
+        return 1;
+    }
+
+    // Load vector SVG icons & full-color Playhead Knot logo (embedded in binary)
+    splice::ui::SvgIconSet icons;
+    icons.load_directory(vk, imgui, SPLICE_ICON_DIR, 32);
+    {
+        std::vector<uint8_t> logo_rgba;
+        if (splice::ui::SvgIconSet::rasterize_embedded_color_rgba("splice_logo", 64, logo_rgba)) {
+            SDL_Surface* icon_surf = SDL_CreateSurfaceFrom(
+                64, 64, SDL_PIXELFORMAT_RGBA32, logo_rgba.data(), 64 * 4);
+            if (icon_surf) {
+                SDL_SetWindowIcon(vk.window(), icon_surf);
+                SDL_DestroySurface(icon_surf);
+            }
+        }
+    }
+
+    // Lazy 10-second video thumbnail cache for Timeline video clips
+    splice::gfx::ThumbnailCache thumbs;
+    thumbs.initialize(vk, imgui, 10.0);
+
+    // Pure C++23 Timeline data model + CommandStack
+    splice::core::Project project;
+    project.name = "Splice Project";
+    project.add_track("V1  Video", splice::core::TrackType::Video);
+    project.add_track("A1  Audio", splice::core::TrackType::Audio);
+    splice::core::CommandStack cmd_stack;
+    splice::ui::TimelineViewState tl_state;
+    tl_state.playhead = 0.0;
+    splice::ui::KeybindingManager keybinds;
+
+    // Snapshot baseline unscaled ImGuiStyle so global UI scaling never drifts.
+    const ImGuiStyle base_ui_style = ImGui::GetStyle();
+    float applied_ui_scale = -1.0f;
+    auto apply_ui_scale = [&](float scale) {
+        const float s = std::clamp(scale, 0.75f, 2.0f);
+        if (std::abs(s - applied_ui_scale) < 1e-4f) return;
+        applied_ui_scale = s;
+        ImGui::GetIO().FontGlobalScale = s;
+        ImGui::GetStyle() = base_ui_style;
+        ImGui::GetStyle().ScaleAllSizes(s);
+    };
+    apply_ui_scale(settings.ui_scale);
+
+    // Default workspace: Preview + Properties (right of Preview) + Timeline (bottom).
+    // Optional panels (Media Bin, Graph, Shortcuts, Settings) stay hidden until toggled.
+    bool show_media_bin = false;
+    bool show_properties = true;
+    bool show_graph_editor = false;
+    bool show_shortcuts = false;
+    bool show_settings = false;
+    bool show_sysinfo = false;
+    bool preview_fullscreen = false;
+    double last_preview_mouse_move = -10.0;
+    ImVec2 prev_preview_mouse_pos(-1.0f, -1.0f);
+    bool show_export_dialog = false;
+
+    // Non-blocking ExportJob state (encodes 1 frame per UI tick -> zero UI freeze!)
+    struct ExportJob {
+        bool active = false;
+        int current_frame = 0;
+        int total_frames = 0;
+        int fps = 60;
+        int width = 0;
+        int height = 0;
+        double total_duration = 0.0;
+        std::string output_path;
+        std::string encoder_name;
+        splice::media::EncodePath encode_path = splice::media::EncodePath::None;
+        splice::media::MediaEncoder encoder;
+        std::vector<uint8_t> rgba_buf;
+    };
+    ExportJob export_job;
+    std::string export_status;
+
+    // Real SDL3 Audio playback (PipeWire/PulseAudio/ALSA via 48 kHz float32)
+    splice::media::AudioPlayer audio_player;
+    std::string audio_err;
+    if (!audio_player.init_device(&audio_err)) {
+        std::println(stderr, "[audio] WARNING: {}", audio_err);
+    }
+    float master_volume = settings.master_volume;
+    std::string active_audio_path;
+    bool was_playing = false;
+
+    // Thread-safe queues for file pickers & drag-and-drop
+    PendingImports pending_imports;
+    PendingImports pending_open_project;
+    PendingImports pending_save_dir;
+    PendingImports pending_export_dir;
+    std::string status_toast;
+
+    // Start screen & project save state
+    bool in_start_screen = true;
+    bool show_save_project_dialog = false;
+    std::string current_project_path;
+    char new_proj_name[128] = "Untitled Project";
+    int new_proj_res_idx = 0; // 0=1920x1080, 1=1920x1200, 2=1280x720, 3=3840x2160
+    int new_proj_fps_idx = 2; // 0=24, 1=30, 2=60
+    std::vector<splice::core::RecentProjectEntry> recent_projects =
+        splice::core::load_recent_projects();
+
+    // Default save/export directories = remembered settings dirs or $HOME (never filename!)
+    const char* home_env = std::getenv("HOME");
+    const std::string default_dir = (home_env && home_env[0] != '\0') ? std::string(home_env) : ".";
+    char save_dir_buf[512]{};
+    char save_name_buf[256] = "";
+    std::snprintf(save_dir_buf, sizeof(save_dir_buf), "%s",
+                  settings.project_dir.empty() ? default_dir.c_str() : settings.project_dir.c_str());
+    char export_dir_buf[512]{};
+    char export_name_buf[256] = "";
+    std::snprintf(export_dir_buf, sizeof(export_dir_buf), "%s",
+                  settings.export_dir.empty() ? default_dir.c_str() : settings.export_dir.c_str());
+
+    // Persistent decoder + GPU frame state for smooth Space playback & fast scrubbing
+    splice::media::MediaDecoder decoder;
+    std::string active_video_path;
+    int active_audio_stream_index = -1;
+    uint64_t last_scrub_seek_ns = 0;
+    bool was_scrubbing = false;
+    splice::gfx::GpuFrame src_frame;
+    splice::gfx::RenderTarget transformed, base, composited;
+    ImTextureID preview_tex = ImTextureID_Invalid;
+    std::string loaded_media_label = "(no media loaded)";
+    double last_decoded_src_time = -1.0;
+
+    AVFrame* scratch_av = av_frame_alloc();
+
+    auto import_decoded_frame = [&](AVFrame* raw, double pts_sec) -> bool {
+        splice::gfx::GpuFrame next;
+        bool ok = false;
+        if (raw->format == AV_PIX_FMT_VAAPI) {
+            ok = next.import_vaapi_frame_dmabuf(vk, raw, pts_sec, &err);
+        } else {
+            VkResult vr = VK_SUCCESS;
+            ok = next.upload_cpu_frame_linear_mapped(vk, raw, pts_sec, &vr, &err);
+        }
+        if (!ok) {
+            return false;
+        }
+
+        const bool size_changed = !composited.is_valid() ||
+                                  composited.width() != next.width() ||
+                                  composited.height() != next.height();
+        if (size_changed) {
+            // Persist window geometry, maximized, and fullscreen status for next launch
+    {
+        const SDL_WindowFlags wf = SDL_GetWindowFlags(vk.window());
+        settings.win_fullscreen = (wf & SDL_WINDOW_FULLSCREEN) != 0;
+        settings.win_maximized = (wf & SDL_WINDOW_MAXIMIZED) != 0;
+        if (!settings.win_fullscreen && !settings.win_maximized) {
+            int wx = 0, wy = 0, ww = 0, wh = 0;
+            if (SDL_GetWindowPosition(vk.window(), &wx, &wy)) {
+                settings.win_x = wx;
+                settings.win_y = wy;
+            }
+            if (SDL_GetWindowSize(vk.window(), &ww, &wh) && ww >= 640 && wh >= 400) {
+                settings.win_w = ww;
+                settings.win_h = wh;
+            }
+        }
+        splice::core::save_settings(settings);
+    }
+
+    vk.wait_idle();
+            if (preview_tex != ImTextureID_Invalid) {
+                imgui.unregister_texture(preview_tex);
+                preview_tex = ImTextureID_Invalid;
+            }
+            transformed.create(vk, next.width(), next.height(), &err);
+            base.create(vk, next.width(), next.height(), &err);
+            composited.create(vk, next.width(), next.height(), &err);
+            base.clear_cpu(0, 0, 0, 255);
+            preview_tex = imgui.register_texture(
+                composited.view(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        }
+
+        src_frame = std::move(next);
+        last_decoded_src_time = pts_sec;
+        return true;
+    };
+
+    auto decode_at_source_time = [&](const std::string& path, double target_src_time,
+                                     bool force_seek, bool exact_seek = true) -> bool {
+        if (!scratch_av || path.empty()) {
+            return false;
+        }
+        if (active_video_path != path || !decoder.is_open()) {
+            if (!decoder.open(path, true)) {
+                return false;
+            }
+            active_video_path = path;
+            last_decoded_src_time = -1.0;
+            force_seek = true;
+        }
+        // Sequential decode when advancing forward smoothly during playback
+        const double delta = target_src_time - last_decoded_src_time;
+        const bool sequential_ok = !force_seek && last_decoded_src_time >= 0.0 &&
+                                   delta >= 0.0 && delta < 0.35;
+        if (!sequential_ok) {
+            decoder.seek_seconds(target_src_time, exact_seek, nullptr);
+        }
+        splice::media::DecodedFrameInfo info{};
+        if (decoder.decode_next_video_frame(scratch_av, &info, false)) {
+            const bool ok = import_decoded_frame(scratch_av, info.pts_seconds);
+            av_frame_unref(scratch_av);
+            return ok;
+        }
+        return false;
+    };
+
+    auto import_media_file = [&](const std::string& path, bool place_on_timeline) -> bool {
+        if (path.empty() || !std::filesystem::exists(path)) {
+            status_toast = "File not found: " + path;
+            return false;
+        }
+        splice::media::MediaDecoder probe;
+        if (!probe.open(path, true)) {
+            status_toast = "Unsupported media: " + path;
+            return false;
+        }
+        const double dur = std::max(0.5, probe.duration_seconds());
+        const bool has_v = probe.has_video();
+        const int vw = probe.video_width();
+        const int vh = probe.video_height();
+        probe.close();
+
+        // Discover ALL audio streams (e.g. OBS recordings with Desktop + Mic/Aux tracks)
+        const auto audio_streams = splice::media::AudioPlayer::probe_audio_streams(path);
+        const bool has_a = !audio_streams.empty();
+
+        std::vector<std::pair<int, std::vector<float>>> stream_peaks;
+        std::vector<float> first_peaks;
+        for (size_t i = 0; i < audio_streams.size(); ++i) {
+            auto p = splice::media::AudioPlayer::extract_waveform_peaks(
+                path, 256, audio_streams[i].stream_index);
+            if (i == 0) first_peaks = p;
+            stream_peaks.emplace_back(audio_streams[i].stream_index, std::move(p));
+        }
+
+        const std::string fname = std::filesystem::path(path).filename().string();
+        splice::core::MediaItem item{};
+        item.name = fname;
+        item.path = path;
+        item.duration = dur;
+        item.width = vw;
+        item.height = vh;
+        item.fps = 60.0;
+        item.has_video = has_v;
+        item.has_audio = has_a;
+        item.audio_stream_count = static_cast<int>(audio_streams.size());
+        item.audio_peaks = std::move(first_peaks);
+        item.audio_stream_peaks = std::move(stream_peaks);
+        const auto media_id = project.add_media(std::move(item));
+
+        if (place_on_timeline) {
+            const double insert_at = tl_state.playhead;
+            const double clip_len = dur; // Full clip duration (no 20s cap)
+
+            auto find_or_create_track = [&](splice::core::TrackType type) -> splice::core::TrackId {
+                const double ins_end = insert_at + clip_len;
+                for (const auto& t : project.tracks) {
+                    if (t.type != type || t.locked) continue;
+                    bool overlaps = false;
+                    for (const auto& c : t.clips) {
+                        if (c.timeline_start < ins_end && c.timeline_end() > insert_at) {
+                            overlaps = true;
+                            break;
+                        }
+                    }
+                    if (!overlaps) {
+                        return t.id;
+                    }
+                }
+                int count = 1;
+                for (const auto& t : project.tracks) {
+                    if (t.type == type) ++count;
+                }
+                const std::string tname = (type == splice::core::TrackType::Video)
+                                              ? ("V" + std::to_string(count) + "  Video")
+                                              : ("A" + std::to_string(count) + "  Audio");
+                return project.add_track(tname, type);
+            };
+
+            std::optional<splice::core::ClipId> new_v_id;
+            splice::core::TrackId target_v_track = 0;
+            splice::core::Clip vc{};
+            if (has_v) {
+                target_v_track = find_or_create_track(splice::core::TrackType::Video);
+                vc = {project.next_id(), media_id, target_v_track, fname,
+                      insert_at, 0.0, clip_len, std::nullopt, {}, -1};
+                new_v_id = vc.id;
+            }
+
+            // Place EVERY audio stream on its own track (A1, A2, A3...)
+            std::vector<std::pair<splice::core::TrackId, splice::core::Clip>> audio_clips;
+            for (size_t i = 0; i < audio_streams.size(); ++i) {
+                const auto& as = audio_streams[i];
+                const auto ta = find_or_create_track(splice::core::TrackType::Audio);
+                const std::string alabel = (audio_streams.size() > 1)
+                                               ? (fname + " [" + as.title + "]")
+                                               : (fname + " (Audio)");
+                splice::core::Clip ac{project.next_id(), media_id, ta, alabel,
+                                      insert_at, 0.0, clip_len, std::nullopt,
+                                      {}, as.stream_index};
+                if (i == 0 && new_v_id.has_value()) {
+                    vc.linked_clip = ac.id;
+                    ac.linked_clip = *new_v_id;
+                }
+                // Reserve track by inserting right away so the next audio stream picks a separate track
+                cmd_stack.execute(std::make_unique<splice::core::InsertClipCommand>(
+                                      ta, std::move(ac), tl_state.insert_mode),
+                                  project);
+                if (!new_v_id && i == 0) {
+                    tl_state.selected_clip = project.find_track(ta)->clips.back().id;
+                }
+            }
+
+            if (new_v_id) {
+                cmd_stack.execute(std::make_unique<splice::core::InsertClipCommand>(
+                                      target_v_track, std::move(vc), tl_state.insert_mode),
+                                  project);
+                tl_state.selected_clip = *new_v_id;
+                loaded_media_label = fname;
+                decode_at_source_time(path, 0.0, true, true);
+            }
+        }
+        status_toast = "Imported " + fname;
+        std::println("[import] {} ({}x{}, {:.2f}s, V={} A={} tracks)",
+                     fname, vw, vh, dur, has_v ? "Y" : "N", audio_streams.size());
+        return true;
+    };
+
+    auto open_import_dialog = [&]() {
+        static const SDL_DialogFileFilter kFilters[] = {
+            {"Media Files", "mp4;mkv;mov;webm;avi;mp3;wav;flac;ogg;m4a;aac"},
+            {"Video Files", "mp4;mkv;mov;webm;avi"},
+            {"Audio Files", "mp3;wav;flac;ogg;m4a;aac"},
+            {"All Files", "*"},
+        };
+        SDL_ShowOpenFileDialog(on_file_dialog_result, &pending_imports, vk.window(),
+                               kFilters, 4, nullptr, true);
+    };
+
+    auto open_project_dialog = [&]() {
+        static const SDL_DialogFileFilter kProjFilters[] = {
+            {"Splice Project", "splice"},
+            {"All Files", "*"},
+        };
+        SDL_ShowOpenFileDialog(on_file_dialog_result, &pending_open_project, vk.window(),
+                               kProjFilters, 2, nullptr, false);
+    };
+
+    auto save_project_as_dialog = [&]() {
+        std::snprintf(save_name_buf, sizeof(save_name_buf), "%s.splice",
+                      project.name.empty() ? "Untitled Project" : project.name.c_str());
+        show_save_project_dialog = true;
+    };
+
+    auto browse_save_folder = [&]() {
+        SDL_ShowOpenFolderDialog(on_file_dialog_result, &pending_save_dir, vk.window(),
+                                 save_dir_buf[0] != '\0' ? save_dir_buf : nullptr, false);
+    };
+
+    auto browse_export_folder = [&]() {
+        SDL_ShowOpenFolderDialog(on_file_dialog_result, &pending_export_dir, vk.window(),
+                                 export_dir_buf[0] != '\0' ? export_dir_buf : nullptr, false);
+    };
+
+    auto reset_media_runtime_state = [&]() {
+        audio_player.pause();
+        audio_player.clear_feeds();
+        active_audio_path.clear();
+        active_video_path.clear();
+        decoder.close();
+        src_frame.destroy();
+        loaded_media_label = "(no media loaded)";
+        last_decoded_src_time = -1.0;
+        tl_state.playhead = 0.0;
+        tl_state.playing = false;
+        tl_state.selected_clip.reset();
+        tl_state.second_selected_clip.reset();
+        cmd_stack.clear();
+    };
+
+    auto create_new_project = [&](const std::string& name, int w, int h, double fps) {
+        reset_media_runtime_state();
+        project = splice::core::Project{};
+        project.name = name.empty() ? "Untitled Project" : name;
+        project.width = w;
+        project.height = h;
+        project.fps = fps;
+        project.add_track("V1  Video", splice::core::TrackType::Video);
+        project.add_track("A1  Audio", splice::core::TrackType::Audio);
+        current_project_path.clear();
+        in_start_screen = false;
+        status_toast = "Created project: " + project.name;
+    };
+
+    auto do_load_project = [&](const std::string& path) -> bool {
+        splice::core::Project loaded;
+        std::string load_err;
+        if (!splice::core::load_project(path, loaded, &load_err)) {
+            status_toast = load_err;
+            return false;
+        }
+        reset_media_runtime_state();
+        project = std::move(loaded);
+        tl_state.playhead = std::max(0.0, project.saved_playhead);
+        tl_state.pixels_per_second = std::max(0.05f, project.saved_zoom_pps);
+        tl_state.scroll_x = std::max(0.0f, project.saved_scroll_x);
+        tl_state.video_scroll_y = std::max(0.0f, project.saved_video_scroll_y);
+        tl_state.audio_scroll_y = std::max(0.0f, project.saved_audio_scroll_y);
+        tl_state.video_pane_frac = std::clamp(project.saved_video_pane_frac, 0.1f, 0.9f);
+        tl_state.playhead_scrubbed = true;
+        current_project_path = path;
+        in_start_screen = false;
+
+        // Re-extract per-stream audio waveforms for media items that still exist on disk
+        for (auto& m : project.media_bin) {
+            if (m.has_audio && std::filesystem::exists(m.path)) {
+                const auto streams = splice::media::AudioPlayer::probe_audio_streams(m.path);
+                m.audio_stream_count = static_cast<int>(streams.size());
+                m.audio_stream_peaks.clear();
+                m.audio_peaks.clear();
+                for (size_t i = 0; i < streams.size(); ++i) {
+                    auto p = splice::media::AudioPlayer::extract_waveform_peaks(
+                        m.path, 512, streams[i].stream_index);
+                    if (i == 0) m.audio_peaks = p;
+                    m.audio_stream_peaks.emplace_back(streams[i].stream_index, std::move(p));
+                }
+            }
+        }
+
+        splice::core::add_recent_project(project.name, path);
+        recent_projects = splice::core::load_recent_projects();
+
+        for (const auto& tr : project.tracks) {
+            if (tr.type != splice::core::TrackType::Video || tr.muted) continue;
+            bool found = false;
+            for (const auto& c : tr.clips) {
+                if (c.contains_time(0.0)) {
+                    if (const auto* m = project.find_media(c.media_id);
+                        m && std::filesystem::exists(m->path)) {
+                        loaded_media_label = m->name;
+                        decode_at_source_time(m->path, c.in_point, true);
+                    }
+                    found = true;
+                    break;
+                }
+            }
+            if (found) break;
+        }
+        status_toast = "Opened " + path;
+        return true;
+    };
+
+    auto do_save_project = [&](const std::string& path) -> bool {
+        std::string target = path;
+        if (target.size() < 7 || target.substr(target.size() - 7) != ".splice") {
+            target += ".splice";
+        }
+        // Derive project title from filename stem when still using default placeholder
+        if (project.name.empty() || project.name == "Untitled Project") {
+            const std::string stem = std::filesystem::path(target).stem().string();
+            if (!stem.empty()) {
+                project.name = stem;
+            }
+        }
+        // Persist per-project timeline playhead, zoom, scroll, and divider state
+        project.saved_playhead = tl_state.playhead;
+        project.saved_zoom_pps = tl_state.pixels_per_second;
+        project.saved_scroll_x = tl_state.scroll_x;
+        project.saved_video_scroll_y = tl_state.video_scroll_y;
+        project.saved_audio_scroll_y = tl_state.audio_scroll_y;
+        project.saved_video_pane_frac = tl_state.video_pane_frac;
+
+        std::string save_err;
+        if (!splice::core::save_project(project, target, &save_err)) {
+            status_toast = save_err;
+            return false;
+        }
+        current_project_path = target;
+        const std::string parent_dir = std::filesystem::path(target).parent_path().string();
+        if (!parent_dir.empty()) {
+            settings.project_dir = parent_dir;
+            std::snprintf(save_dir_buf, sizeof(save_dir_buf), "%s", parent_dir.c_str());
+            splice::core::save_settings(settings);
+        }
+        splice::core::add_recent_project(project.name, target);
+        recent_projects = splice::core::load_recent_projects();
+        status_toast = "Saved " + target;
+        std::println("[project] Saved: {}", target);
+        return true;
+    };
+
+    if (!media_path.empty() && std::filesystem::exists(media_path)) {
+        if (media_path.size() >= 7 && media_path.substr(media_path.size() - 7) == ".splice") {
+            do_load_project(media_path);
+        } else {
+            in_start_screen = false;
+            import_media_file(media_path, true);
+            cmd_stack.clear();
+        }
+    }
+
+    // Live push-constant parameters (updated from Properties or selected clip keyframes)
+    splice::gfx::TransformColorParams tc{};
+    float rotation_deg = 0.0f;
+    splice::gfx::CompositeParams cp{};
+    bool dirty = true;
+    bool build_default_dock = !std::filesystem::exists("splice_layout.ini");
+
+    auto setup_default_dock_layout = [](ImGuiID dockspace_id) {
+        ImGui::DockBuilderRemoveNode(dockspace_id);
+        ImGui::DockBuilderAddNode(dockspace_id, ImGuiDockNodeFlags_DockSpace);
+        ImGui::DockBuilderSetNodeSize(dockspace_id, ImGui::GetMainViewport()->WorkSize);
+
+        ImGuiID dock_top = dockspace_id;
+        ImGuiID dock_bottom = 0;
+        ImGui::DockBuilderSplitNode(dock_top, ImGuiDir_Down, 0.34f, &dock_bottom, &dock_top);
+
+        ImGuiID dock_right = 0;
+        ImGui::DockBuilderSplitNode(dock_top, ImGuiDir_Right, 0.27f, &dock_right, &dock_top);
+
+        // Default workspace: Preview (top-left) + Properties Inspector (top-right) + Timeline (bottom)
+        ImGui::DockBuilderDockWindow("Preview", dock_top);
+        ImGui::DockBuilderDockWindow("Properties", dock_right);
+        ImGui::DockBuilderDockWindow("Timeline", dock_bottom);
+
+        // Pre-assign dock slots for optional panels when toggled on
+        ImGuiID dock_left = 0;
+        ImGui::DockBuilderSplitNode(dock_top, ImGuiDir_Left, 0.22f, &dock_left, &dock_top);
+        ImGui::DockBuilderDockWindow("Media Bin", dock_left);
+        ImGui::DockBuilderDockWindow("Shortcuts", dock_right);
+
+        ImGuiID dock_graph = 0;
+        ImGui::DockBuilderSplitNode(dock_bottom, ImGuiDir_Right, 0.34f, &dock_graph, &dock_bottom);
+        ImGui::DockBuilderDockWindow("Graph Editor", dock_graph);
+        ImGui::DockBuilderFinish(dockspace_id);
+    };
+
+    auto dispatch_preview = [&]() {
+        if (!src_frame.is_valid() || !composited.is_valid()) {
+            return;
+        }
+        tc.rotation_rad = rotation_deg * (3.14159265f / 180.0f);
+        compute.run_transform_color(src_frame, transformed, tc, &err);
+        compute.run_composite(base, transformed, composited, cp, &err);
+        compute.transition_for_sample(composited);
+        dirty = false;
+    };
+
+    auto find_active_video_clip = [&](double t) -> const splice::core::Clip* {
+        for (const auto& track : project.tracks) {
+            if (track.type != splice::core::TrackType::Video || track.muted) {
+                continue;
+            }
+            for (const auto& c : track.clips) {
+                if (c.contains_time(t)) {
+                    return &c;
+                }
+            }
+        }
+        return nullptr;
+    };
+
+    auto find_active_audio_clip = [&](double t) -> const splice::core::Clip* {
+        for (const auto& track : project.tracks) {
+            if (track.type != splice::core::TrackType::Audio || track.muted) {
+                continue;
+            }
+            for (const auto& c : track.clips) {
+                if (c.contains_time(t)) {
+                    return &c;
+                }
+            }
+        }
+        return nullptr;
+    };
+
+    auto start_export_job = [&]() {
+        if (export_job.active) return;
+        const double total_dur = project.duration();
+        if (total_dur <= 0.0 || !composited.is_valid()) {
+            export_status = "Nothing to export on timeline.";
+            return;
+        }
+        const int ew = static_cast<int>(composited.width());
+        const int eh = static_cast<int>(composited.height());
+        const int efps = static_cast<int>(std::max(1.0, project.fps));
+        const int total_frames = std::max(1, static_cast<int>(std::ceil(total_dur * efps)));
+
+        constexpr const char* kExt[] = {".mp4", ".mkv", ".mov"};
+        constexpr const char* kMux[] = {"mp4", "matroska", "mov"};
+        const int cidx = std::clamp(settings.export_container_idx, 0, 2);
+
+        std::string out_file = export_name_buf;
+        if (out_file.empty()) out_file = "splice_export";
+        // Strip existing known extension before appending selected container extension
+        for (const char* ext : kExt) {
+            const std::string es(ext);
+            if (out_file.size() >= es.size() &&
+                out_file.substr(out_file.size() - es.size()) == es) {
+                out_file.resize(out_file.size() - es.size());
+                break;
+            }
+        }
+        out_file += kExt[cidx];
+        const std::string resolved_export_path =
+            (std::filesystem::path(export_dir_buf) / out_file).string();
+
+        // Persist export preferences
+        settings.export_dir = export_dir_buf;
+        settings.master_volume = master_volume;
+        splice::core::save_settings(settings);
+
+        splice::media::ExportConfig cfg{};
+        cfg.output_path = resolved_export_path;
+        cfg.container_format = kMux[cidx];
+        cfg.width = ew;
+        cfg.height = eh;
+        cfg.fps = efps;
+        cfg.keyframe_interval_sec = settings.export_keyframe_interval_sec;
+        cfg.codec = (settings.export_codec_idx == 1)
+                        ? splice::media::ExportVideoCodec::HEVC
+                        : splice::media::ExportVideoCodec::H264;
+        cfg.prefer_vaapi = settings.export_prefer_vaapi;
+        cfg.rate_control = static_cast<splice::media::ExportRateControl>(settings.export_rc_mode);
+        cfg.video_bitrate = static_cast<int64_t>(settings.export_target_bitrate_kbps) * 1000;
+        cfg.max_video_bitrate = static_cast<int64_t>(settings.export_max_bitrate_kbps) * 1000;
+        cfg.cqp_level = settings.export_cqp_level;
+        cfg.audio_bitrate = static_cast<int64_t>(settings.export_audio_bitrate_kbps) * 1000;
+
+        if (!export_job.encoder.open(cfg)) {
+            export_status = "Export failed: " + export_job.encoder.last_error();
+            return;
+        }
+
+        tl_state.playing = false;
+        audio_player.pause();
+
+        export_job.active = true;
+        export_job.current_frame = 0;
+        export_job.total_frames = total_frames;
+        export_job.fps = efps;
+        export_job.width = ew;
+        export_job.height = eh;
+        export_job.total_duration = total_dur;
+        export_job.output_path = resolved_export_path;
+        export_job.encoder_name = export_job.encoder.video_encoder_name();
+        export_job.encode_path = export_job.encoder.video_encode_path();
+        export_status = "Exporting via " + export_job.encoder_name + "...";
+    };
+
+    auto step_export_job = [&]() {
+        if (!export_job.active) return;
+
+        if (export_job.current_frame < export_job.total_frames) {
+            const int i = export_job.current_frame;
+            const double t = static_cast<double>(i) / export_job.fps;
+            if (const auto* vc = find_active_video_clip(t)) {
+                if (const auto* media = project.find_media(vc->media_id)) {
+                    const double src_t = vc->in_point + (t - vc->timeline_start);
+                    decode_at_source_time(media->path, src_t, i == 0, true);
+                }
+                const auto eval = vc->effects.evaluate(t - vc->timeline_start);
+                tc.pos_x = eval.pos_x;
+                tc.pos_y = eval.pos_y;
+                tc.scale_x = eval.scale_x;
+                tc.scale_y = eval.scale_y;
+                tc.rotation_rad = eval.rotation_deg * (3.14159265f / 180.0f);
+                tc.brightness = eval.brightness;
+                tc.contrast = eval.contrast;
+                tc.saturation = eval.saturation;
+                cp.opacity = eval.opacity * vc->fade_multiplier(t - vc->timeline_start);
+            }
+            if (src_frame.is_valid()) {
+                compute.run_transform_color(src_frame, transformed, tc, &err);
+                compute.run_composite(base, transformed, composited, cp, &err);
+                composited.readback_rgba(export_job.rgba_buf, &err);
+                export_job.encoder.encode_rgba_frame(
+                    export_job.rgba_buf.data(), export_job.width * 4, i);
+                compute.transition_for_sample(composited);
+            }
+            ++export_job.current_frame;
+        } else {
+            // Mix & encode ALL real unmuted timeline audio clips into ONE stereo AAC track
+            std::vector<splice::media::ExportAudioSegment> audio_segs;
+            size_t active_audio_tracks = 0;
+            for (const auto& track : project.tracks) {
+                if (track.type != splice::core::TrackType::Audio || track.muted) continue;
+                bool track_had_clip = false;
+                for (const auto& c : track.clips) {
+                    if (const auto* m = project.find_media(c.media_id)) {
+                        audio_segs.push_back({m->path, c.audio_stream_index,
+                                              c.timeline_start, c.in_point, c.out_point,
+                                              track.volume * master_volume,
+                                              c.fade_in, c.fade_out});
+                        track_had_clip = true;
+                    }
+                }
+                if (track_had_clip) ++active_audio_tracks;
+            }
+            export_job.encoder.encode_timeline_audio(
+                audio_segs, export_job.total_duration, settings.mix_all_audio_tracks);
+            export_job.encoder.finalize();
+            export_job.active = false;
+
+            export_status = "Done! Exported " + std::to_string(export_job.total_frames) +
+                            " frames | mixed " + std::to_string(audio_segs.size()) +
+                            " audio clip(s) from " + std::to_string(active_audio_tracks) +
+                            " track(s) into 1 stereo AAC via " + export_job.encoder_name +
+                            " (" + splice::media::encode_path_name(export_job.encode_path) +
+                            ") -> " + export_job.output_path;
+            std::println("[export] {}", export_status);
+        }
+    };
+
+    if (src_frame.is_valid()) {
+        dispatch_preview();
+    }
+
+    bool running = true;
+    int rendered_frames = 0;
+    uint64_t last_ticks = SDL_GetTicksNS();
+
+    while (running) {
+        const uint64_t now_ticks = SDL_GetTicksNS();
+        const double dt = std::clamp(
+            static_cast<double>(now_ticks - last_ticks) / 1e9, 0.0, 0.1);
+        last_ticks = now_ticks;
+
+        SDL_Event event{};
+        while (SDL_PollEvent(&event)) {
+            imgui.process_event(event);
+            if (event.type == SDL_EVENT_QUIT) {
+                running = false;
+            } else if (event.type == SDL_EVENT_DROP_FILE && event.drop.data != nullptr) {
+                pending_imports.push(event.drop.data);
+            } else if (event.type == SDL_EVENT_KEY_DOWN && event.key.key == SDLK_F11) {
+                is_fullscreen = !is_fullscreen;
+                SDL_SetWindowFullscreen(vk.window(), is_fullscreen);
+            } else if (event.type == SDL_EVENT_WINDOW_RESIZED ||
+                       event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) {
+                vk.request_resize();
+            }
+        }
+
+        // Process any queued file dialog or drag-and-drop events
+        {
+            std::string p;
+            while (pending_imports.pop(p)) {
+                if (in_start_screen) {
+                    in_start_screen = false;
+                }
+                import_media_file(p, true);
+            }
+            while (pending_open_project.pop(p)) {
+                do_load_project(p);
+            }
+            while (pending_save_dir.pop(p)) {
+                std::snprintf(save_dir_buf, sizeof(save_dir_buf), "%s", p.c_str());
+                settings.project_dir = p;
+                splice::core::save_settings(settings);
+            }
+            while (pending_export_dir.pop(p)) {
+                std::snprintf(export_dir_buf, sizeof(export_dir_buf), "%s", p.c_str());
+                settings.export_dir = p;
+                splice::core::save_settings(settings);
+            }
+        }
+
+        imgui.begin_frame();
+        thumbs.begin_frame();
+        if (keybinds.is_action_pressed("app.quit")) {
+            running = false;
+        }
+        if (!in_start_screen) {
+            if (ImGui::GetIO().KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_S, false)) {
+                if (current_project_path.empty()) save_project_as_dialog();
+                else do_save_project(current_project_path);
+            }
+            if (ImGui::GetIO().KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_O, false)) {
+                if (ImGui::GetIO().KeyShift) open_project_dialog();
+                else open_import_dialog();
+            }
+            if (keybinds.is_action_pressed("view.preview_fullscreen")) {
+                preview_fullscreen = !preview_fullscreen;
+                last_preview_mouse_move = ImGui::GetTime();
+            }
+            if (preview_fullscreen && ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+                preview_fullscreen = false;
+            } else if (preview_fullscreen && ImGui::GetIO().KeyShift) {
+                const double dur = std::max(0.01, project.duration());
+                if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow, true)) {
+                    tl_state.playhead = std::max(0.0, tl_state.playhead - 5.0);
+                    tl_state.playhead_scrubbed = true;
+                    last_preview_mouse_move = ImGui::GetTime();
+                } else if (ImGui::IsKeyPressed(ImGuiKey_RightArrow, true)) {
+                    tl_state.playhead = std::min(dur, tl_state.playhead + 5.0);
+                    tl_state.playhead_scrubbed = true;
+                    last_preview_mouse_move = ImGui::GetTime();
+                }
+            }
+            splice::ui::handle_timeline_shortcuts(project, cmd_stack, tl_state, keybinds);
+        }
+
+        // Advance playhead during Space playback
+        if (tl_state.playing) {
+            const double proj_dur = project.duration();
+            tl_state.playhead += dt;
+            if (proj_dur > 0.0 && tl_state.playhead >= proj_dur) {
+                tl_state.playhead = 0.0;
+                tl_state.playhead_scrubbed = true;
+            }
+        }
+
+        // Synchronize multi-track SDL3 Audio mixer with ALL unmuted audio tracks
+        // (respects mute, deleted tracks, and per-track volume — identical to export!)
+        const bool scrub_released_audio = was_scrubbing && !tl_state.playhead_scrubbed;
+        const bool force_audio_seek =
+            (tl_state.playing && !was_playing) || scrub_released_audio ||
+            (tl_state.playhead_scrubbed && !was_scrubbing);
+
+        std::vector<splice::media::ActiveAudioFeed> feeds;
+        for (const auto& track : project.tracks) {
+            if (track.type != splice::core::TrackType::Audio || track.muted) {
+                continue;
+            }
+            for (const auto& c : track.clips) {
+                if (c.contains_time(tl_state.playhead)) {
+                    if (const auto* am = project.find_media(c.media_id)) {
+                        const double asrc_t = c.in_point + (tl_state.playhead - c.timeline_start);
+                        const float fade_g = c.fade_multiplier(tl_state.playhead - c.timeline_start);
+                        feeds.push_back({track.id, am->path, c.audio_stream_index, asrc_t, track.volume * fade_g});
+                    }
+                    break;
+                }
+            }
+        }
+        audio_player.set_volume(master_volume);
+        audio_player.update_feeds(feeds, force_audio_seek);
+        if (tl_state.playing && !feeds.empty()) {
+            if (!audio_player.is_playing()) audio_player.play();
+        } else if (audio_player.is_playing()) {
+            audio_player.pause();
+        }
+        was_playing = tl_state.playing;
+
+        // Decode active video frame & evaluate keyframes when playing or scrubbing:
+        // - Active scrub drag: fast keyframe seek throttled to ~50 ms so playhead stays buttery smooth!
+        // - Scrub release: single exact seek to land on the exact frame.
+        const bool scrub_released = was_scrubbing && !tl_state.playhead_scrubbed;
+        was_scrubbing = tl_state.playhead_scrubbed;
+
+        if (tl_state.playing || tl_state.playhead_scrubbed || scrub_released) {
+            if (const auto* active = find_active_video_clip(tl_state.playhead)) {
+                if (const auto* vmedia = project.find_media(active->media_id)) {
+                    const double src_t = active->in_point + (tl_state.playhead - active->timeline_start);
+                    const bool path_changed = (active_video_path != vmedia->path);
+                    const bool frame_due =
+                        std::abs(src_t - last_decoded_src_time) >= (1.0 / std::max(1.0, project.fps)) * 0.5;
+                    const bool scrub_throttle_ok = (now_ticks - last_scrub_seek_ns) >= 50'000'000ULL;
+
+                    if (path_changed || scrub_released) {
+                        if (decode_at_source_time(vmedia->path, src_t, true, true)) {
+                            dirty = true;
+                            last_scrub_seek_ns = now_ticks;
+                        }
+                    } else if (tl_state.playhead_scrubbed && frame_due && scrub_throttle_ok) {
+                        if (decode_at_source_time(vmedia->path, src_t, true, false)) {
+                            dirty = true;
+                            last_scrub_seek_ns = now_ticks;
+                        }
+                    } else if (tl_state.playing && frame_due) {
+                        if (decode_at_source_time(vmedia->path, src_t, false, false)) {
+                            dirty = true;
+                        }
+                    }
+                    // Apply clip keyframes when present
+                    const double local_t = tl_state.playhead - active->timeline_start;
+                    const bool has_kfs =
+                        !active->effects.pos_x.empty() || !active->effects.pos_y.empty() ||
+                        !active->effects.scale_x.empty() || !active->effects.scale_y.empty() ||
+                        !active->effects.rotation_deg.empty() || !active->effects.brightness.empty() ||
+                        !active->effects.contrast.empty() || !active->effects.saturation.empty() ||
+                        !active->effects.opacity.empty();
+                    const bool has_fades = (active->fade_in > 1e-6 || active->fade_out > 1e-6);
+                    if (has_kfs) {
+                        const auto ev = active->effects.evaluate(local_t);
+                        tc.pos_x = ev.pos_x;
+                        tc.pos_y = ev.pos_y;
+                        tc.scale_x = ev.scale_x;
+                        tc.scale_y = ev.scale_y;
+                        rotation_deg = ev.rotation_deg;
+                        tc.brightness = ev.brightness;
+                        tc.contrast = ev.contrast;
+                        tc.saturation = ev.saturation;
+                        cp.opacity = ev.opacity * active->fade_multiplier(local_t);
+                        dirty = true;
+                    } else if (has_fades) {
+                        cp.opacity = active->fade_multiplier(local_t);
+                        dirty = true;
+                    } else {
+                        cp.opacity = active->effects.opacity.evaluate(local_t);
+                    }
+                }
+            }
+        }
+
+        if (export_job.active) {
+            step_export_job();
+        } else if (dirty && src_frame.is_valid()) {
+            dispatch_preview();
+        }
+
+        // Match top-bar rounding to the rest of the editor panels
+        const float bar_round = base_ui_style.WindowRounding * settings.ui_scale;
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, bar_round);
+        if (ImGui::BeginMainMenuBar()) {
+            const ImVec2 bar_pos = ImGui::GetWindowPos();
+            const float bar_h = ImGui::GetWindowHeight();
+            const float win_w = ImGui::GetWindowWidth();
+            drag_state.bar_height = static_cast<int>(bar_h);
+            if (ImGui::BeginMenu("File")) {
+                if (ImGui::MenuItem("New Project")) {
+                    reset_media_runtime_state();
+                    in_start_screen = true;
+                }
+                if (ImGui::MenuItem("Open Project...", "Ctrl+Shift+O")) {
+                    open_project_dialog();
+                }
+                if (!in_start_screen) {
+                    if (ImGui::MenuItem("Save Project", "Ctrl+S")) {
+                        if (current_project_path.empty()) save_project_as_dialog();
+                        else do_save_project(current_project_path);
+                    }
+                    if (ImGui::MenuItem("Save Project As...")) {
+                        save_project_as_dialog();
+                    }
+                    ImGui::Separator();
+                    if (ImGui::MenuItem("Import Media...", "Ctrl+O")) {
+                        open_import_dialog();
+                    }
+                    if (ImGui::MenuItem("Export...", nullptr)) {
+                        show_export_dialog = true;
+                    }
+                }
+                ImGui::Separator();
+                if (ImGui::MenuItem("Exit", keybinds.format_action_shortcut("app.quit").c_str())) {
+                    running = false;
+                }
+                ImGui::EndMenu();
+            }
+            if (ImGui::BeginMenu("Track")) {
+                if (ImGui::MenuItem("Add Video Track")) {
+                    int count = 1;
+                    for (const auto& t : project.tracks) {
+                        if (t.type == splice::core::TrackType::Video) ++count;
+                    }
+                    project.add_track("V" + std::to_string(count) + "  Video",
+                                      splice::core::TrackType::Video);
+                }
+                if (ImGui::MenuItem("Add Audio Track")) {
+                    int count = 1;
+                    for (const auto& t : project.tracks) {
+                        if (t.type == splice::core::TrackType::Audio) ++count;
+                    }
+                    project.add_track("A" + std::to_string(count) + "  Audio",
+                                      splice::core::TrackType::Audio);
+                }
+                ImGui::EndMenu();
+            }
+            if (ImGui::BeginMenu("View")) {
+                if (ImGui::MenuItem("Preview Fullscreen",
+                                    keybinds.format_action_shortcut("view.preview_fullscreen").c_str(),
+                                    &preview_fullscreen)) {
+                    last_preview_mouse_move = ImGui::GetTime();
+                }
+                if (ImGui::MenuItem("Fullscreen", "F11", &is_fullscreen)) {
+                    SDL_SetWindowFullscreen(vk.window(), is_fullscreen);
+                }
+                if (ImGui::MenuItem("Reset Layout")) {
+                    build_default_dock = true;
+                }
+                ImGui::EndMenu();
+            }
+
+            // Dedicated top-bar panel & action buttons (not hidden inside menus!)
+            if (!in_start_screen) {
+                ImGui::SameLine(0.0f, 14.0f);
+                if (ImGui::SmallButton(show_media_bin ? "[Media Bin]" : "Media Bin")) {
+                    show_media_bin = !show_media_bin;
+                }
+                ImGui::SameLine(0.0f, 4.0f);
+                if (ImGui::SmallButton(show_graph_editor ? "[Graph]" : "Graph")) {
+                    show_graph_editor = !show_graph_editor;
+                }
+                ImGui::SameLine(0.0f, 4.0f);
+                if (ImGui::SmallButton(show_properties ? "[Properties]" : "Properties")) {
+                    show_properties = !show_properties;
+                }
+                ImGui::SameLine(0.0f, 4.0f);
+                if (ImGui::SmallButton(show_shortcuts ? "[Shortcuts]" : "Shortcuts")) {
+                    show_shortcuts = !show_shortcuts;
+                }
+                ImGui::SameLine(0.0f, 4.0f);
+                if (ImGui::SmallButton(show_settings ? "[Settings]" : "Settings")) {
+                    show_settings = !show_settings;
+                }
+                ImGui::SameLine(0.0f, 4.0f);
+                if (ImGui::SmallButton(show_sysinfo ? "[Sysinfo]" : "Sysinfo")) {
+                    show_sysinfo = !show_sysinfo;
+                }
+                ImGui::SameLine(0.0f, 8.0f);
+                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.176f, 0.659f, 0.722f, 0.85f));
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.243f, 0.761f, 0.824f, 1.0f));
+                if (ImGui::SmallButton(" Export ")) {
+                    show_export_dialog = true;
+                }
+                ImGui::PopStyleColor(2);
+            }
+            drag_state.left_reserved = static_cast<int>(ImGui::GetCursorPosX()) + 12;
+
+            // Pixel-perfect centered Playhead Knot logo + "Splice" title (drawn on draw list)
+            const float ui_s = settings.ui_scale;
+            const ImTextureID bar_logo = icons.get("splice_logo");
+            const float logo_sz = 18.0f * ui_s;
+            const float logo_gap = 6.0f * ui_s;
+            const ImVec2 txt_sz = ImGui::CalcTextSize("Splice");
+            const float group_w = txt_sz.x + (bar_logo != ImTextureID_Invalid ? (logo_sz + logo_gap) : 0.0f);
+            float cx = bar_pos.x + (win_w - group_w) * 0.5f;
+            ImDrawList* bdl = ImGui::GetWindowDrawList();
+            if (bar_logo != ImTextureID_Invalid) {
+                const float ly = bar_pos.y + (bar_h - logo_sz) * 0.5f;
+                bdl->AddImage(bar_logo, ImVec2(cx, ly), ImVec2(cx + logo_sz, ly + logo_sz));
+                cx += logo_sz + logo_gap;
+            }
+            bdl->AddText(ImVec2(cx, bar_pos.y + (bar_h - txt_sz.y) * 0.5f),
+                         IM_COL32(219, 230, 242, 235), "Splice");
+
+            // Window control buttons anchored flush to the right edge & vertically centered
+            const ImVec2 ic_sz(14.0f * ui_s, 14.0f * ui_s);
+            const float btn_pad = 4.0f * ui_s;
+            const float btn_w = ic_sz.x + btn_pad * 2.0f;
+            const float btn_h = ic_sz.y + btn_pad * 2.0f;
+            const float btn_gap = 3.0f * ui_s;
+            const float right_margin = 6.0f * ui_s;
+            const float controls_w = btn_w * 4.0f + btn_gap * 3.0f + right_margin;
+            ImGui::SetCursorPos(ImVec2(win_w - controls_w, (bar_h - btn_h) * 0.5f));
+            drag_state.right_reserved = static_cast<int>(controls_w) + 6;
+
+            const ImVec4 ic_tint(0.86f, 0.90f, 0.95f, 1.0f);
+            const ImVec4 ic_hover(0.22f, 0.27f, 0.34f, 0.85f);
+
+            if (splice::ui::SvgIconSet::icon_button("##win_min", icons.get("minimize"),
+                                                    ic_sz, ic_tint, ic_hover, "Minimize")) {
+                SDL_MinimizeWindow(vk.window());
+            }
+            ImGui::SameLine(0.0f, btn_gap);
+            ImGui::SetCursorPosY((bar_h - btn_h) * 0.5f);
+            if (splice::ui::SvgIconSet::icon_button("##win_max",
+                                                    icons.get(is_maximized ? "restore" : "maximize"),
+                                                    ic_sz, ic_tint, ic_hover,
+                                                    is_maximized ? "Restore" : "Maximize")) {
+                is_maximized = !is_maximized;
+                if (is_maximized) SDL_MaximizeWindow(vk.window());
+                else SDL_RestoreWindow(vk.window());
+            }
+            ImGui::SameLine(0.0f, btn_gap);
+            ImGui::SetCursorPosY((bar_h - btn_h) * 0.5f);
+            if (splice::ui::SvgIconSet::icon_button("##win_fs",
+                                                    icons.get(is_fullscreen ? "exit_fullscreen" : "fullscreen"),
+                                                    ic_sz, ic_tint, ic_hover,
+                                                    is_fullscreen ? "Exit Fullscreen (F11)" : "Fullscreen (F11)")) {
+                is_fullscreen = !is_fullscreen;
+                SDL_SetWindowFullscreen(vk.window(), is_fullscreen);
+            }
+            ImGui::SameLine(0.0f, btn_gap);
+            ImGui::SetCursorPosY((bar_h - btn_h) * 0.5f);
+            if (splice::ui::SvgIconSet::icon_button("##win_close", icons.get("close"),
+                                                    ic_sz, ic_tint,
+                                                    ImVec4(0.82f, 0.24f, 0.22f, 0.95f),
+                                                    "Close (Ctrl+Q)")) {
+                running = false;
+            }
+
+            ImGui::EndMainMenuBar();
+        }
+        ImGui::PopStyleVar();
+
+        if (in_start_screen) {
+            const ImGuiViewport* vp = ImGui::GetMainViewport();
+            ImGui::SetNextWindowPos(vp->WorkPos);
+            ImGui::SetNextWindowSize(vp->WorkSize);
+            ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.055f, 0.067f, 0.090f, 1.0f));
+            ImGui::Begin("##start_screen", nullptr,
+                         ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+                             ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollbar);
+
+            const float left_w = 420.0f;
+            const float right_w = 500.0f;
+            const float gap_w = 28.0f;
+            const float total_w = left_w + gap_w + right_w;
+            const float card_h = 340.0f;
+            const float content_h = 92.0f + card_h;
+            const float start_x = std::max(28.0f, (vp->WorkSize.x - total_w) * 0.5f);
+            const float start_y = std::max(28.0f, (vp->WorkSize.y - content_h) * 0.5f);
+
+            // Hero header with locked-in Playhead Knot SVG logo
+            ImGui::SetCursorPos(ImVec2(start_x, start_y));
+            const ImTextureID hero_logo = icons.get("splice_logo");
+            if (hero_logo != ImTextureID_Invalid) {
+                ImGui::Image(hero_logo, ImVec2(58.0f, 58.0f));
+                ImGui::SameLine(0.0f, 16.0f);
+            }
+            ImGui::BeginGroup();
+            ImGui::Dummy(ImVec2(0.0f, 4.0f));
+            ImGui::SetWindowFontScale(1.45f);
+            ImGui::TextColored(ImVec4(0.92f, 0.96f, 0.99f, 1.0f), "SPLICE");
+            ImGui::SetWindowFontScale(1.0f);
+            ImGui::TextColored(ImVec4(0.42f, 0.55f, 0.66f, 1.0f),
+                               "Native Linux Video Editor  •  Vulkan + VAAPI Zero-Copy");
+            ImGui::EndGroup();
+
+            // Left card: New Project
+            ImGui::SetCursorPos(ImVec2(start_x, start_y + 84.0f));
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.082f, 0.102f, 0.135f, 1.0f));
+            ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 10.0f);
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(22.0f, 20.0f));
+            ImGui::BeginChild("##new_proj_card", ImVec2(left_w, card_h), ImGuiChildFlags_Borders);
+            ImGui::TextColored(ImVec4(0.243f, 0.761f, 0.824f, 1.0f), "NEW PROJECT");
+            ImGui::Separator();
+            ImGui::Dummy(ImVec2(0.0f, 8.0f));
+
+            const float lbl_w = 104.0f;
+            const float input_w = ImGui::GetContentRegionAvail().x - lbl_w;
+
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextDisabled("Project Name");
+            ImGui::SameLine(lbl_w + 22.0f);
+            ImGui::SetNextItemWidth(input_w);
+            ImGui::InputText("##proj_name", new_proj_name, sizeof(new_proj_name));
+
+            ImGui::Dummy(ImVec2(0.0f, 4.0f));
+            const char* res_labels[] = {"1920 x 1080 (1080p)", "1920 x 1200 (16:10)",
+                                        "1280 x 720 (720p)", "3840 x 2160 (4K)"};
+            const int res_w[] = {1920, 1920, 1280, 3840};
+            const int res_h[] = {1080, 1200, 720, 2160};
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextDisabled("Resolution");
+            ImGui::SameLine(lbl_w + 22.0f);
+            ImGui::SetNextItemWidth(input_w);
+            ImGui::Combo("##proj_res", &new_proj_res_idx, res_labels, 4);
+
+            ImGui::Dummy(ImVec2(0.0f, 4.0f));
+            const char* fps_labels[] = {"24 fps", "30 fps", "60 fps"};
+            const double fps_vals[] = {24.0, 30.0, 60.0};
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextDisabled("Frame Rate");
+            ImGui::SameLine(lbl_w + 22.0f);
+            ImGui::SetNextItemWidth(input_w);
+            ImGui::Combo("##proj_fps", &new_proj_fps_idx, fps_labels, 3);
+
+            // Quick preset chips
+            ImGui::Dummy(ImVec2(0.0f, 8.0f));
+            ImGui::TextDisabled("Quick Presets");
+            if (ImGui::SmallButton("1080p60")) { new_proj_res_idx = 0; new_proj_fps_idx = 2; }
+            ImGui::SameLine(0.0f, 6.0f);
+            if (ImGui::SmallButton("16:10 60")) { new_proj_res_idx = 1; new_proj_fps_idx = 2; }
+            ImGui::SameLine(0.0f, 6.0f);
+            if (ImGui::SmallButton("4K60")) { new_proj_res_idx = 3; new_proj_fps_idx = 2; }
+            ImGui::SameLine(0.0f, 6.0f);
+            if (ImGui::SmallButton("1080p30")) { new_proj_res_idx = 0; new_proj_fps_idx = 1; }
+
+            // Primary action buttons
+            ImGui::Dummy(ImVec2(0.0f, 18.0f));
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.176f, 0.659f, 0.722f, 0.95f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.243f, 0.761f, 0.824f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.140f, 0.560f, 0.620f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.04f, 0.06f, 0.08f, 1.0f));
+            const float btn_w = (ImGui::GetContentRegionAvail().x - 10.0f) * 0.5f;
+            if (ImGui::Button("Create Project", ImVec2(btn_w, 38.0f))) {
+                create_new_project(new_proj_name, res_w[new_proj_res_idx],
+                                   res_h[new_proj_res_idx], fps_vals[new_proj_fps_idx]);
+            }
+            ImGui::PopStyleColor(4);
+            ImGui::SameLine(0.0f, 10.0f);
+            if (ImGui::Button("Open Project...", ImVec2(btn_w, 38.0f))) {
+                open_project_dialog();
+            }
+
+            if (!status_toast.empty()) {
+                ImGui::Dummy(ImVec2(0.0f, 10.0f));
+                ImGui::TextWrapped("%s", status_toast.c_str());
+            }
+            ImGui::EndChild();
+
+            // Right card: Recent Projects
+            ImGui::SetCursorPos(ImVec2(start_x + left_w + gap_w, start_y + 84.0f));
+            ImGui::BeginChild("##recent_card", ImVec2(right_w, card_h), ImGuiChildFlags_Borders);
+            ImGui::TextColored(ImVec4(0.886f, 0.604f, 0.227f, 1.0f), "RECENT PROJECTS");
+            ImGui::Separator();
+            ImGui::Dummy(ImVec2(0.0f, 6.0f));
+            if (recent_projects.empty()) {
+                ImGui::Dummy(ImVec2(0.0f, 64.0f));
+                ImGui::TextDisabled("No recent projects yet.");
+                ImGui::TextDisabled("Create a new project on the left or open an existing .splice file.");
+            } else {
+                std::string to_remove;
+                std::string to_open;
+                ImDrawList* rdl = ImGui::GetWindowDrawList();
+                for (const auto& r : recent_projects) {
+                    ImGui::PushID(r.path.c_str());
+                    const bool exists = std::filesystem::exists(r.path);
+                    const std::string display_name =
+                        (r.name.empty() || r.name == "Untitled Project")
+                            ? std::filesystem::path(r.path).stem().string()
+                            : r.name;
+
+                    const float row_w = ImGui::GetContentRegionAvail().x;
+                    const float row_h = 54.0f;
+                    const ImVec2 p0 = ImGui::GetCursorScreenPos();
+                    const ImVec2 p1(p0.x + row_w, p0.y + row_h);
+
+                    const float rm_w = 64.0f;
+                    ImGui::InvisibleButton("##open_row", ImVec2(row_w - rm_w - 8.0f, row_h));
+                    const bool hov = ImGui::IsItemHovered();
+                    if (ImGui::IsItemClicked(ImGuiMouseButton_Left)) {
+                        if (exists) to_open = r.path;
+                        else status_toast = "Project file missing: " + r.path;
+                    }
+
+                    rdl->AddRectFilled(p0, p1,
+                                       hov ? IM_COL32(34, 42, 54, 255) : IM_COL32(24, 30, 39, 255),
+                                       7.0f);
+                    rdl->AddRectFilled(p0, ImVec2(p0.x + 4.0f, p1.y),
+                                       exists ? IM_COL32(62, 184, 204, 235)
+                                              : IM_COL32(226, 96, 82, 220),
+                                       7.0f, ImDrawFlags_RoundCornersLeft);
+                    rdl->AddText(ImVec2(p0.x + 14.0f, p0.y + 9.0f),
+                                 exists ? IM_COL32(232, 238, 246, 255)
+                                        : IM_COL32(180, 140, 136, 230),
+                                 display_name.c_str());
+                    rdl->PushClipRect(ImVec2(p0.x + 14.0f, p0.y + 28.0f),
+                                      ImVec2(p1.x - rm_w - 14.0f, p1.y - 4.0f), true);
+                    rdl->AddText(ImVec2(p0.x + 14.0f, p0.y + 30.0f),
+                                 IM_COL32(128, 144, 164, 230),
+                                 exists ? r.path.c_str() : (r.path + " (missing)").c_str());
+                    rdl->PopClipRect();
+
+                    ImGui::SetCursorScreenPos(ImVec2(p1.x - rm_w - 6.0f, p0.y + 15.0f));
+                    if (ImGui::SmallButton("Remove")) {
+                        to_remove = r.path;
+                    }
+                    ImGui::SetCursorScreenPos(ImVec2(p0.x, p1.y + 8.0f));
+                    ImGui::Dummy(ImVec2(0.0f, 0.0f));
+                    ImGui::PopID();
+                }
+                if (!to_open.empty()) {
+                    do_load_project(to_open);
+                } else if (!to_remove.empty()) {
+                    splice::core::remove_recent_project(to_remove);
+                    recent_projects = splice::core::load_recent_projects();
+                }
+            }
+            ImGui::EndChild();
+            ImGui::PopStyleVar(2);
+            ImGui::PopStyleColor();
+
+            ImGui::End();
+            ImGui::PopStyleColor();
+        } else if (preview_fullscreen) {
+            // Mirror draw_timeline_panel(): reset each frame so fullscreen scrubbing
+            // doesn't leave playhead_scrubbed stuck true forever.
+            tl_state.playhead_scrubbed = false;
+            const ImGuiViewport* vp = ImGui::GetMainViewport();
+            const float top_bar_h = 30.0f;
+            ImGui::SetNextWindowPos(ImVec2(vp->Pos.x, vp->Pos.y + (is_fullscreen ? 0.0f : top_bar_h)));
+            ImGui::SetNextWindowSize(ImVec2(vp->Size.x, vp->Size.y - (is_fullscreen ? 0.0f : top_bar_h)));
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+            ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.0f, 0.0f, 0.0f, 1.0f));
+            ImGui::Begin("##preview_fullscreen", nullptr,
+                         ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+                             ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollbar |
+                             ImGuiWindowFlags_NoScrollWithMouse);
+
+            const ImVec2 win_pos = ImGui::GetWindowPos();
+            const ImVec2 avail = ImGui::GetContentRegionAvail();
+            const ImVec2 mouse = ImGui::GetIO().MousePos;
+            const double now_ui = ImGui::GetTime();
+            if (std::abs(mouse.x - prev_preview_mouse_pos.x) > 1.0f ||
+                std::abs(mouse.y - prev_preview_mouse_pos.y) > 1.0f) {
+                prev_preview_mouse_pos = mouse;
+                last_preview_mouse_move = now_ui;
+            }
+
+            // Centered aspect-preserving video frame (pure black when no video clip at playhead)
+            const bool has_video_at_ph_fs = (find_active_video_clip(tl_state.playhead) != nullptr);
+            if (has_video_at_ph_fs && preview_tex != ImTextureID_Invalid) {
+                const float src_w = static_cast<float>(composited.width());
+                const float src_h = static_cast<float>(composited.height());
+                const float scale = std::min(avail.x / std::max(1.0f, src_w),
+                                             avail.y / std::max(1.0f, src_h));
+                const ImVec2 draw_size(std::max(1.0f, src_w * scale),
+                                       std::max(1.0f, src_h * scale));
+                const ImVec2 img_pos((avail.x - draw_size.x) * 0.5f,
+                                     (avail.y - draw_size.y) * 0.5f);
+                ImGui::SetCursorPos(img_pos);
+                ImGui::Image(preview_tex, draw_size);
+                if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+                    preview_fullscreen = false;
+                } else if (ImGui::IsItemHovered() && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+                    tl_state.playing = !tl_state.playing;
+                    last_preview_mouse_move = now_ui;
+                }
+            } else {
+                // Keep full area clickable to toggle play/pause over black gaps
+                ImGui::SetCursorPos(ImVec2(0.0f, 0.0f));
+                ImGui::InvisibleButton("##fs_black_hit", ImVec2(std::max(1.0f, avail.x), std::max(1.0f, avail.y)));
+                if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+                    preview_fullscreen = false;
+                } else if (ImGui::IsItemHovered() && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+                    tl_state.playing = !tl_state.playing;
+                    last_preview_mouse_move = now_ui;
+                }
+            }
+
+            // Minor translucent on-screen control bar (visible when paused, hovered, or moving mouse)
+            const float bar_w = std::min(avail.x - 40.0f, 700.0f);
+            const float bar_h = 62.0f;
+            const ImVec2 bar_pos(win_pos.x + (avail.x - bar_w) * 0.5f,
+                                 win_pos.y + avail.y - bar_h - 18.0f);
+            const bool over_bar = (mouse.x >= bar_pos.x && mouse.x <= bar_pos.x + bar_w &&
+                                   mouse.y >= bar_pos.y && mouse.y <= bar_pos.y + bar_h);
+            const bool show_bar = (!tl_state.playing) || over_bar || ((now_ui - last_preview_mouse_move) < 2.2);
+            if (show_bar) {
+                ImGui::SetCursorScreenPos(bar_pos);
+                ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.06f, 0.08f, 0.11f, 0.82f));
+                ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 8.0f);
+                ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12.0f, 8.0f));
+                ImGui::BeginChild("##preview_fs_hud", ImVec2(bar_w, bar_h),
+                                  ImGuiChildFlags_Borders,
+                                  ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+
+                const double total_dur = std::max(0.01, project.duration());
+                if (ImGui::SmallButton("<< 5s")) {
+                    tl_state.playhead = std::max(0.0, tl_state.playhead - 5.0);
+                    tl_state.playhead_scrubbed = true;
+                }
+                ImGui::SameLine();
+                const ImTextureID pp_tex = icons.get(tl_state.playing ? "pause" : "play");
+                if (pp_tex != ImTextureID_Invalid) {
+                    if (splice::ui::SvgIconSet::icon_button(
+                            "##fs_play", pp_tex, ImVec2(16.0f, 16.0f),
+                            ImVec4(0.95f, 0.97f, 1.0f, 1.0f),
+                            ImVec4(0.24f, 0.76f, 0.82f, 0.40f),
+                            tl_state.playing ? "Pause (Space)" : "Play (Space)")) {
+                        tl_state.playing = !tl_state.playing;
+                    }
+                } else if (ImGui::SmallButton(tl_state.playing ? "Pause" : "Play")) {
+                    tl_state.playing = !tl_state.playing;
+                }
+                ImGui::SameLine();
+                if (ImGui::SmallButton("5s >>")) {
+                    tl_state.playhead = std::min(total_dur, tl_state.playhead + 5.0);
+                    tl_state.playhead_scrubbed = true;
+                }
+                ImGui::SameLine();
+
+                static bool fs_scrubbing = false;
+                static bool fs_resume_after_scrub = false;
+                float scrub_t = static_cast<float>(std::clamp(tl_state.playhead, 0.0, total_dur));
+                const float scrub_w = std::max(80.0f, ImGui::GetContentRegionAvail().x - 165.0f);
+                ImGui::SetNextItemWidth(scrub_w);
+                if (ImGui::SliderFloat("##fs_scrub", &scrub_t, 0.0f, static_cast<float>(total_dur), "")) {
+                    tl_state.playhead = static_cast<double>(scrub_t);
+                    tl_state.playhead_scrubbed = true;
+                }
+                const bool fs_active = ImGui::IsItemActive();
+                if (fs_active && !fs_scrubbing) {
+                    fs_scrubbing = true;
+                    fs_resume_after_scrub = tl_state.playing;
+                    tl_state.playing = false;
+                } else if (!fs_active && fs_scrubbing) {
+                    fs_scrubbing = false;
+                    if (fs_resume_after_scrub) {
+                        tl_state.playing = true;
+                        fs_resume_after_scrub = false;
+                    }
+                }
+                if (fs_scrubbing) {
+                    tl_state.playhead_scrubbed = true;
+                }
+                ImGui::SameLine();
+                const int cur_m = static_cast<int>(tl_state.playhead) / 60;
+                const double cur_s = std::fmod(tl_state.playhead, 60.0);
+                const int tot_m = static_cast<int>(total_dur) / 60;
+                const double tot_s = std::fmod(total_dur, 60.0);
+                ImGui::Text("%02d:%04.1f / %02d:%04.1f", cur_m, cur_s, tot_m, tot_s);
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Exit")) {
+                    preview_fullscreen = false;
+                }
+
+                ImGui::TextDisabled("Space: Play/Pause  •  Left/Right: +/-1 frame  •  Shift+Left/Right: +/-5s  •  Home/End  •  Ctrl+F / Esc: Exit");
+
+                ImGui::EndChild();
+                ImGui::PopStyleVar(2);
+                ImGui::PopStyleColor();
+            }
+
+            ImGui::End();
+            ImGui::PopStyleColor();
+            ImGui::PopStyleVar();
+        } else {
+        const ImGuiID dockspace_id = ImGui::DockSpaceOverViewport(0, ImGui::GetMainViewport());
+        if (build_default_dock) {
+            setup_default_dock_layout(dockspace_id);
+            build_default_dock = false;
+        }
+        // Core panel 1: Preview (panel keeps theme bg; video canvas itself is black when empty/gap)
+        if (ImGui::Begin("Preview")) {
+            const ImVec2 avail = ImGui::GetContentRegionAvail();
+            const bool has_video_at_ph = (find_active_video_clip(tl_state.playhead) != nullptr);
+            const float src_w = static_cast<float>(
+                (has_video_at_ph && composited.width() > 0) ? composited.width()
+                                                             : std::max(1, project.width));
+            const float src_h = static_cast<float>(
+                (has_video_at_ph && composited.height() > 0) ? composited.height()
+                                                              : std::max(1, project.height));
+            const float scale = std::min(avail.x / src_w, avail.y / src_h);
+            const ImVec2 draw_size(std::max(1.0f, src_w * scale),
+                                   std::max(1.0f, src_h * scale));
+            const ImVec2 cursor = ImGui::GetCursorPos();
+            ImGui::SetCursorPos(ImVec2(cursor.x + (avail.x - draw_size.x) * 0.5f,
+                                       cursor.y + (avail.y - draw_size.y) * 0.5f));
+            if (has_video_at_ph && preview_tex != ImTextureID_Invalid) {
+                ImGui::Image(preview_tex, draw_size);
+            } else {
+                const ImVec2 p0 = ImGui::GetCursorScreenPos();
+                ImGui::GetWindowDrawList()->AddRectFilled(
+                    p0, ImVec2(p0.x + draw_size.x, p0.y + draw_size.y),
+                    IM_COL32(0, 0, 0, 255));
+                ImGui::Dummy(draw_size);
+            }
+        }
+        ImGui::End();
+
+        // Core panel 2: Timeline
+        splice::ui::draw_timeline_panel(project, cmd_stack, tl_state, &keybinds, &thumbs);
+
+        // Optional panels (hidden by default; toggle via View menu)
+        if (show_media_bin) {
+            if (ImGui::Begin("Media Bin", &show_media_bin)) {
+                if (ImGui::Button("Import Media... (Ctrl+O)")) {
+                    open_import_dialog();
+                }
+                ImGui::SameLine();
+                ImGui::TextDisabled("Drag clips onto Timeline");
+                ImGui::Separator();
+
+                if (project.media_bin.empty()) {
+                    ImGui::TextDisabled("No media imported. Click Import Media or drop files onto the window.");
+                } else {
+                    const float avail_w = ImGui::GetContentRegionAvail().x;
+                    const float gap = 8.0f;
+                    const float card_w = 136.0f;
+                    const float thumb_h = 84.0f;
+                    const float card_h = thumb_h + 34.0f;
+                    const int cols = std::max(1, static_cast<int>((avail_w + gap) / (card_w + gap)));
+                    ImDrawList* dl = ImGui::GetWindowDrawList();
+
+                    int col = 0;
+                    for (const auto& m : project.media_bin) {
+                        if (col > 0) ImGui::SameLine(0.0f, gap);
+                        ImGui::PushID(static_cast<int>(m.id));
+
+                        const ImVec2 p0 = ImGui::GetCursorScreenPos();
+                        const ImVec2 p1(p0.x + card_w, p0.y + card_h);
+                        const ImVec2 t1(p1.x, p0.y + thumb_h);
+
+                        ImGui::InvisibleButton("##media_card", ImVec2(card_w, card_h));
+                        const bool hov = ImGui::IsItemHovered();
+                        const bool active = ImGui::IsItemActive();
+
+                        // Card frame
+                        dl->AddRectFilled(p0, p1,
+                                          hov ? IM_COL32(34, 42, 54, 255) : IM_COL32(22, 27, 35, 255),
+                                          6.0f);
+
+                        // Thumbnail or audio-only graphic
+                        if (m.has_video) {
+                            const double sample_t = std::max(0.0, m.duration * 0.12);
+                            const ImTextureID ttex = thumbs.get_or_request(m.path, sample_t);
+                            if (ttex != ImTextureID_Invalid) {
+                                dl->AddImageRounded(ttex, p0, t1, ImVec2(0, 0), ImVec2(1, 1),
+                                                    IM_COL32(255, 255, 255, 255), 6.0f,
+                                                    ImDrawFlags_RoundCornersTop);
+                            } else {
+                                dl->AddRectFilled(p0, t1, IM_COL32(28, 60, 74, 255), 6.0f,
+                                                  ImDrawFlags_RoundCornersTop);
+                                dl->AddText(ImVec2(p0.x + card_w * 0.5f - 18.0f, p0.y + thumb_h * 0.5f - 8.0f),
+                                            IM_COL32(140, 204, 218, 220), "VIDEO");
+                            }
+                        } else {
+                            dl->AddRectFilled(p0, t1, IM_COL32(72, 50, 22, 255), 6.0f,
+                                              ImDrawFlags_RoundCornersTop);
+                            // Simple decorative waveform bars for audio-only items
+                            const float mid_y = p0.y + thumb_h * 0.5f;
+                            for (int bi = 0; bi < 16; ++bi) {
+                                const float bx = p0.x + 12.0f + bi * 7.2f;
+                                const float bh = 6.0f + 20.0f * std::abs(std::sin(bi * 0.9f + static_cast<float>(m.id)));
+                                dl->AddRectFilled(ImVec2(bx, mid_y - bh * 0.5f),
+                                                  ImVec2(bx + 4.0f, mid_y + bh * 0.5f),
+                                                  IM_COL32(236, 172, 82, 220), 2.0f);
+                            }
+                        }
+
+                        // Top-left type badge (V+A / V / A)
+                        const char* badge = (m.has_video && m.has_audio) ? "V+A"
+                                            : (m.has_video ? "V" : "A");
+                        const ImU32 badge_col = m.has_video ? IM_COL32(42, 162, 182, 230)
+                                                            : IM_COL32(220, 148, 52, 230);
+                        dl->AddRectFilled(ImVec2(p0.x + 5.0f, p0.y + 5.0f),
+                                          ImVec2(p0.x + 34.0f, p0.y + 21.0f),
+                                          IM_COL32(10, 13, 18, 210), 3.0f);
+                        dl->AddText(ImVec2(p0.x + 9.0f, p0.y + 5.0f), badge_col, badge);
+
+                        // Bottom-right duration pill
+                        const int dm = static_cast<int>(m.duration) / 60;
+                        const int ds = static_cast<int>(m.duration) % 60;
+                        char dur_buf[16]{};
+                        std::snprintf(dur_buf, sizeof(dur_buf), "%02d:%02d", dm, ds);
+                        const ImVec2 dsz = ImGui::CalcTextSize(dur_buf);
+                        dl->AddRectFilled(ImVec2(t1.x - dsz.x - 10.0f, t1.y - dsz.y - 6.0f),
+                                          ImVec2(t1.x - 4.0f, t1.y - 3.0f),
+                                          IM_COL32(10, 13, 18, 215), 3.0f);
+                        dl->AddText(ImVec2(t1.x - dsz.x - 7.0f, t1.y - dsz.y - 5.0f),
+                                    IM_COL32(236, 240, 246, 245), dur_buf);
+
+                        // Clip name clipped inside bottom strip
+                        dl->PushClipRect(ImVec2(p0.x + 6.0f, t1.y + 4.0f),
+                                         ImVec2(p1.x - 6.0f, p1.y - 4.0f), true);
+                        dl->AddText(ImVec2(p0.x + 6.0f, t1.y + 7.0f),
+                                    IM_COL32(226, 232, 240, 255), m.name.c_str());
+                        dl->PopClipRect();
+
+                        // Crisp border (cyan on hover/drag)
+                        dl->AddRect(p0, p1,
+                                    (hov || active) ? IM_COL32(62, 184, 204, 255)
+                                                    : IM_COL32(48, 58, 74, 255),
+                                    6.0f, 0, hov ? 1.8f : 1.0f);
+
+                        // Drag source -> Timeline drop target
+                        if (ImGui::BeginDragDropSource(ImGuiDragDropFlags_SourceAllowNullID)) {
+                            const splice::core::MediaId payload_id = m.id;
+                            ImGui::SetDragDropPayload("SPLICE_MEDIA_ID", &payload_id, sizeof(payload_id));
+                            if (m.has_video) {
+                                const ImTextureID ptex = thumbs.get_or_request(m.path, std::max(0.0, m.duration * 0.12));
+                                if (ptex != ImTextureID_Invalid) {
+                                    ImGui::Image(ptex, ImVec2(96.0f, 54.0f));
+                                }
+                            }
+                            ImGui::Text("%s (%s)", m.name.c_str(), dur_buf);
+                            ImGui::EndDragDropSource();
+                        }
+
+                        // Double-click inserts directly at playhead
+                        if (hov && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+                            if (m.has_video) {
+                                splice::ui::action_insert_from_media(project, cmd_stack, tl_state, m.id);
+                            } else if (m.has_audio) {
+                                for (const auto& tr : project.tracks) {
+                                    if (tr.type == splice::core::TrackType::Audio && !tr.locked) {
+                                        splice::core::Clip ac{project.next_id(), m.id, tr.id, m.name,
+                                                              tl_state.playhead, 0.0, m.duration,
+                                                              std::nullopt, {}};
+                                        cmd_stack.execute(
+                                            std::make_unique<splice::core::InsertClipCommand>(
+                                                tr.id, std::move(ac), tl_state.insert_mode),
+                                            project);
+                                        break;
+                                    }
+                                }
+                            }
+                        } else if (hov) {
+                            ImGui::SetTooltip("%s\n%dx%d • %.2fs • %s\nDouble-click or drag to Timeline",
+                                              m.name.c_str(), m.width, m.height, m.duration, badge);
+                        }
+
+                        ImGui::PopID();
+                        col = (col + 1) % cols;
+                    }
+                }
+                ImGui::Separator();
+                ImGui::SliderFloat("Master Vol", &master_volume, 0.0f, 1.5f, "%.2f");
+                if (!status_toast.empty()) {
+                    ImGui::TextDisabled("%s", status_toast.c_str());
+                }
+            }
+            ImGui::End();
+        }
+
+        if (show_save_project_dialog) {
+            if (ImGui::Begin("Save Project As", &show_save_project_dialog, ImGuiWindowFlags_AlwaysAutoResize)) {
+                ImGui::InputText("Folder", save_dir_buf, sizeof(save_dir_buf));
+                ImGui::SameLine();
+                if (ImGui::Button("Browse...##save_dir")) {
+                    browse_save_folder();
+                }
+                ImGui::InputText("File Name", save_name_buf, sizeof(save_name_buf));
+                const std::string resolved =
+                    (std::filesystem::path(save_dir_buf) / save_name_buf).string();
+                ImGui::TextDisabled("Path: %s", resolved.c_str());
+                ImGui::Dummy(ImVec2(0.0f, 6.0f));
+                if (ImGui::Button("Save", ImVec2(110.0f, 0.0f))) {
+                    if (do_save_project(resolved)) {
+                        show_save_project_dialog = false;
+                    }
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Cancel", ImVec2(110.0f, 0.0f))) {
+                    show_save_project_dialog = false;
+                }
+            }
+            ImGui::End();
+        }
+
+        if (show_settings) {
+            if (ImGui::Begin("Settings", &show_settings, ImGuiWindowFlags_AlwaysAutoResize)) {
+                bool changed = false;
+                ImGui::SeparatorText("Appearance");
+                if (ImGui::SliderFloat("Global UI Scale", &settings.ui_scale, 0.75f, 2.00f, "%.2fx")) {
+                    apply_ui_scale(settings.ui_scale);
+                    changed = true;
+                }
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Reset 1.0x")) {
+                    settings.ui_scale = 1.0f;
+                    apply_ui_scale(settings.ui_scale);
+                    changed = true;
+                }
+                ImGui::SeparatorText("Audio");
+                changed |= ImGui::Checkbox("Mix all unmuted audio tracks into one AAC track on export",
+                                           &settings.mix_all_audio_tracks);
+                if (ImGui::SliderFloat("Master Volume", &master_volume, 0.0f, 1.5f, "%.2f")) {
+                    settings.master_volume = master_volume;
+                    changed = true;
+                }
+                ImGui::SeparatorText("Default Export");
+                const char* codecs[] = {"H.264", "H.265 / HEVC"};
+                changed |= ImGui::Combo("Codec", &settings.export_codec_idx, codecs, 2);
+                changed |= ImGui::Checkbox("Prefer VAAPI Hardware Encode", &settings.export_prefer_vaapi);
+                if (changed || ImGui::Button("Save Settings")) {
+                    splice::core::save_settings(settings);
+                }
+                ImGui::TextDisabled("Saved to splice_settings.cfg");
+            }
+            ImGui::End();
+        }
+
+        if (show_export_dialog) {
+            if (ImGui::Begin("Export Video", &show_export_dialog, ImGuiWindowFlags_AlwaysAutoResize)) {
+                bool cfg_changed = false;
+                ImGui::InputText("Folder", export_dir_buf, sizeof(export_dir_buf));
+                ImGui::SameLine();
+                if (ImGui::Button("Browse...##export_dir")) {
+                    browse_export_folder();
+                }
+                ImGui::InputText("File Name", export_name_buf, sizeof(export_name_buf));
+                constexpr const char* kExt[] = {".mp4", ".mkv", ".mov"};
+                const int cidx = std::clamp(settings.export_container_idx, 0, 2);
+                std::string disp_file = export_name_buf;
+                if (disp_file.empty()) disp_file = "splice_export";
+                for (const char* ext : kExt) {
+                    const std::string es(ext);
+                    if (disp_file.size() >= es.size() &&
+                        disp_file.substr(disp_file.size() - es.size()) == es) {
+                        disp_file.resize(disp_file.size() - es.size());
+                        break;
+                    }
+                }
+                disp_file += kExt[cidx];
+                const std::string resolved =
+                    (std::filesystem::path(export_dir_buf) / disp_file).string();
+                ImGui::TextDisabled("Output: %s", resolved.c_str());
+
+                const char* containers[] = {"MP4 (.mp4)", "MKV (.mkv)", "MOV / QuickTime (.mov)"};
+                cfg_changed |= ImGui::Combo("Container", &settings.export_container_idx, containers, 3);
+
+                ImGui::SeparatorText("Video Encoding");
+                const char* codecs[] = {"H.264", "H.265 / HEVC"};
+                cfg_changed |= ImGui::Combo("Codec", &settings.export_codec_idx, codecs, 2);
+                cfg_changed |= ImGui::Checkbox("Use VAAPI Hardware Encode (default)",
+                                               &settings.export_prefer_vaapi);
+                cfg_changed |= ImGui::SliderInt("Keyframe Interval (s)",
+                                                &settings.export_keyframe_interval_sec,
+                                                1, 10, "%d s");
+
+                const char* rc_modes[] = {"CBR (Constant Bitrate)",
+                                          "VBR (Target + Max Sustained)",
+                                          "CQP (Constant Quality)"};
+                int rc_idx = static_cast<int>(settings.export_rc_mode);
+                if (ImGui::Combo("Rate Control", &rc_idx, rc_modes, 3)) {
+                    settings.export_rc_mode = static_cast<splice::core::RateControlMode>(rc_idx);
+                    cfg_changed = true;
+                }
+
+                if (settings.export_rc_mode == splice::core::RateControlMode::CBR) {
+                    cfg_changed |= ImGui::SliderInt("Target Bitrate (kbps)",
+                                                    &settings.export_target_bitrate_kbps,
+                                                    1000, 60000, "%d kbps");
+                } else if (settings.export_rc_mode == splice::core::RateControlMode::VBR) {
+                    cfg_changed |= ImGui::SliderInt("Target Bitrate (kbps)",
+                                                    &settings.export_target_bitrate_kbps,
+                                                    1000, 60000, "%d kbps");
+                    cfg_changed |= ImGui::SliderInt("Max / Sustained Bitrate (kbps)",
+                                                    &settings.export_max_bitrate_kbps,
+                                                    1000, 80000, "%d kbps");
+                } else {
+                    cfg_changed |= ImGui::SliderInt("CQP Level (lower = better)",
+                                                    &settings.export_cqp_level,
+                                                    1, 51, "QP %d");
+                }
+
+                ImGui::SeparatorText("Audio Encoding");
+                cfg_changed |= ImGui::SliderInt("Audio Bitrate (kbps)",
+                                                &settings.export_audio_bitrate_kbps,
+                                                64, 320, "%d kbps");
+                cfg_changed |= ImGui::Checkbox("Mix all unmuted audio tracks into one AAC track",
+                                               &settings.mix_all_audio_tracks);
+
+                if (cfg_changed) {
+                    settings.export_dir = export_dir_buf;
+                    splice::core::save_settings(settings);
+                }
+
+                // Estimated file size
+                const double dur = project.duration();
+                double est_video_kbps = static_cast<double>(settings.export_target_bitrate_kbps);
+                if (settings.export_rc_mode == splice::core::RateControlMode::CQP) {
+                    // Rough empirical estimate for CQP relative to QP 22 @ ~10 Mbps
+                    est_video_kbps = 10000.0 * std::pow(2.0, (22.0 - settings.export_cqp_level) / 6.0);
+                    if (settings.export_codec_idx == 1) est_video_kbps *= 0.65;
+                }
+                const double total_kbps = est_video_kbps + settings.export_audio_bitrate_kbps;
+                const double est_mib = (total_kbps * 1000.0 / 8.0) * dur / (1024.0 * 1024.0);
+                ImGui::Separator();
+                if (est_mib >= 1024.0) {
+                    ImGui::Text("Estimated Size: %.2f GiB  (Duration: %.1fs)", est_mib / 1024.0, dur);
+                } else {
+                    ImGui::Text("Estimated Size: %.1f MiB  (Duration: %.1fs)", est_mib, dur);
+                }
+
+                ImGui::Dummy(ImVec2(0.0f, 6.0f));
+                if (export_job.active) {
+                    const float prog =
+                        export_job.total_frames > 0
+                            ? static_cast<float>(export_job.current_frame) /
+                                  static_cast<float>(export_job.total_frames)
+                            : 0.0f;
+                    char ov[64]{};
+                    std::snprintf(ov, sizeof(ov), "%d / %d (%.0f%%)",
+                                  export_job.current_frame, export_job.total_frames, prog * 100.0f);
+                    ImGui::ProgressBar(prog, ImVec2(320.0f, 22.0f), ov);
+                    ImGui::SameLine();
+                    if (ImGui::Button("Cancel")) {
+                        export_job.encoder.close();
+                        export_job.active = false;
+                        export_status = "Export cancelled.";
+                    }
+                } else {
+                    if (ImGui::Button("Export Now", ImVec2(140.0f, 0.0f))) {
+                        start_export_job();
+                    }
+                }
+
+                if (!export_status.empty()) {
+                    ImGui::Separator();
+                    ImGui::TextWrapped("%s", export_status.c_str());
+                }
+            }
+            ImGui::End();
+        }
+
+        if (show_properties) {
+            const auto pres = splice::ui::draw_properties_panel(
+                project, cmd_stack, tl_state, tc, rotation_deg, cp, &icons, &show_properties);
+            if (pres.params_changed) {
+                dirty = true;
+            }
+            if (pres.open_graph_requested) {
+                show_graph_editor = true;
+            }
+        }
+
+        if (show_graph_editor) {
+            splice::ui::draw_graph_editor_panel(project, cmd_stack, tl_state);
+        }
+
+        if (show_shortcuts) {
+            keybinds.draw_panel(&show_shortcuts);
+        }
+
+        if (show_sysinfo) {
+            splice::ui::draw_sysinfo_panel(vk, project, export_dir_buf, &show_sysinfo);
+        }
+        } // end editor (not start screen)
+
+        const bool rendered = vk.render_frame(0.055f, 0.067f, 0.086f, 1.0f,
+                                              [&](VkCommandBuffer cmd) {
+                                                  imgui.end_frame_and_render(cmd);
+                                              });
+        if (!rendered) {
+            std::println(stderr, "Render failed: {}", vk.last_error());
+            break;
+        }
+
+        ++rendered_frames;
+        if (max_frames > 0 && rendered_frames >= max_frames) {
+            running = false;
+        }
+    }
+
+    // Persist window geometry, maximized, and fullscreen status for next launch
+    {
+        const SDL_WindowFlags wf = SDL_GetWindowFlags(vk.window());
+        settings.win_fullscreen = (wf & SDL_WINDOW_FULLSCREEN) != 0;
+        settings.win_maximized = (wf & SDL_WINDOW_MAXIMIZED) != 0;
+        if (!settings.win_fullscreen && !settings.win_maximized) {
+            int wx = 0, wy = 0, ww = 0, wh = 0;
+            if (SDL_GetWindowPosition(vk.window(), &wx, &wy)) {
+                settings.win_x = wx;
+                settings.win_y = wy;
+            }
+            if (SDL_GetWindowSize(vk.window(), &ww, &wh) && ww >= 640 && wh >= 400) {
+                settings.win_w = ww;
+                settings.win_h = wh;
+            }
+        }
+        splice::core::save_settings(settings);
+    }
+
+    vk.wait_idle();
+    thumbs.shutdown();
+    icons.shutdown();
+    if (preview_tex != ImTextureID_Invalid) {
+        imgui.unregister_texture(preview_tex);
+    }
+    av_frame_free(&scratch_av);
+    std::println("[splice] Rendered {} frame(s) cleanly.", rendered_frames);
+    return 0;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    av_log_set_level(AV_LOG_ERROR);
+    std::println("Splice v0.1.0");
+
+    std::string media_path;
+    int max_frames = -1;
+
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--stage12" && i + 3 < argc) {
+            const std::string in_path = argv[++i];
+            const std::string hw_out = argv[++i];
+            const std::string sw_out = argv[++i];
+            const int frames = (i + 1 < argc) ? std::atoi(argv[++i]) : 30;
+            const auto codec = (i + 1 < argc && std::string(argv[i + 1]) == "hevc")
+                                   ? splice::media::ExportVideoCodec::HEVC
+                                   : splice::media::ExportVideoCodec::H264;
+            return run_stage12_verify(in_path, hw_out, sw_out, frames, codec);
+        } else if (arg == "--frames" && i + 1 < argc) {
+            max_frames = std::atoi(argv[++i]);
+        } else if (arg == "--probe") {
+            splice::media::VaapiDevice vaapi;
+            vaapi.initialize();
+            splice::media::VaapiDevice::print_probe_report(vaapi);
+            return 0;
+        } else if (arg == "--meminfo") {
+            splice::gfx::VulkanContext vk;
+            if (!vk.initialize("Splice — meminfo", 640, 360)) return 1;
+            vk.dump_memory_and_interop_info();
+            return 0;
+        } else if (arg.rfind("--", 0) != 0) {
+            media_path = arg;
+        }
+    }
+
+    return run_splice_app(media_path, max_frames);
+}

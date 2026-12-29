@@ -1,0 +1,61 @@
+#pragma once
+
+#include <optional>
+#include <unordered_map>
+
+#include "core/commands.hpp"
+#include "core/timeline.hpp"
+#include "gfx/thumbnail_cache.hpp"
+#include "ui/keybindings.hpp"
+
+namespace splice::ui {
+
+struct ClipSlideAnim {
+    double start_offset_sec = 0.0; // initial (old_start - new_start) in seconds
+    double start_time = -1.0;      // lazily stamped on first rendered frame (< 0 = pending)
+    double duration = 0.24;        // seconds
+};
+
+struct TimelineViewState {
+    double playhead = 0.0;
+    float pixels_per_second = 60.0f;
+    float scroll_x = 0.0f;
+    float video_scroll_y = 0.0f;   // 0 = V1 sits right above divider; >0 scrolls up to V2/V3...
+    float audio_scroll_y = 0.0f;   // 0 = A1 sits right below divider; >0 scrolls down to A2/A3...
+    float video_pane_frac = 0.50f; // resizable divider ratio between Video (top) and Audio (bottom)
+    std::optional<core::ClipId> selected_clip;
+    std::optional<core::ClipId> second_selected_clip;
+    core::RippleScope ripple_scope = core::RippleScope::AllSyncedTracks;
+    core::EditInsertMode insert_mode = core::EditInsertMode::Overwrite;
+    bool playing = false;
+    bool playhead_scrubbed = false;
+    bool snap_enabled = true;
+    // Pure visual horizontal offset animation for ripple delete / Q / E / undo / redo.
+    std::unordered_map<core::ClipId, ClipSlideAnim> clip_visual_offsets;
+};
+
+// Draws the Timeline panel using ImDrawList for ruler, tracks, clips,
+// audio waveform overlays, link indicators, drag-to-move, editing toolbar,
+// and draggable playhead. All mutations route exclusively through CommandStack.
+void draw_timeline_panel(core::Project& project,
+                         core::CommandStack& commands,
+                         TimelineViewState& state,
+                         const KeybindingManager* keybinds = nullptr,
+                         gfx::ThumbnailCache* thumbs = nullptr);
+
+// Editing action helpers (called by toolbar buttons AND keyboard shortcuts).
+bool action_split(core::Project& project, core::CommandStack& commands, TimelineViewState& state);
+bool action_delete(core::Project& project, core::CommandStack& commands, TimelineViewState& state, bool ripple);
+bool action_ripple_trim_left(core::Project& project, core::CommandStack& commands, TimelineViewState& state);
+bool action_ripple_trim_right(core::Project& project, core::CommandStack& commands, TimelineViewState& state);
+bool action_toggle_link(core::Project& project, core::CommandStack& commands, TimelineViewState& state);
+bool action_insert_from_media(core::Project& project, core::CommandStack& commands,
+                              TimelineViewState& state, core::MediaId media_id);
+
+// Dispatches timeline editing/navigation shortcuts through KeybindingManager.
+void handle_timeline_shortcuts(core::Project& project,
+                               core::CommandStack& commands,
+                               TimelineViewState& state,
+                               const KeybindingManager& keybinds);
+
+} // namespace splice::ui

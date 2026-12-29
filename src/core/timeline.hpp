@@ -1,0 +1,191 @@
+#pragma once
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "core/keyframe.hpp"
+
+namespace splice::core {
+
+using MediaId = uint64_t;
+using TrackId = uint64_t;
+using ClipId = uint64_t;
+
+enum class TrackType {
+    Video,
+    Audio,
+};
+
+enum class BlendMode {
+    Normal = 0,
+    Add = 1,
+    Multiply = 2,
+    Screen = 3,
+};
+
+enum class RippleScope {
+    CurrentTrack,
+    AllSyncedTracks,
+};
+
+enum class EditInsertMode {
+    Insert,
+    Overwrite,
+};
+
+struct MediaItem {
+    MediaId id = 0;
+    std::string name;
+    std::string path;
+    double duration = 0.0;
+    int width = 0;
+    int height = 0;
+    double fps = 0.0;
+    bool has_video = false;
+    bool has_audio = false;
+    std::vector<float> audio_peaks; // default/first audio stream waveform bins
+    int audio_stream_count = 0;
+    // Per-stream waveform bins: (FFmpeg stream_index, normalized peaks [0..1])
+    std::vector<std::pair<int, std::vector<float>>> audio_stream_peaks;
+
+    [[nodiscard]] const std::vector<float>* peaks_for_stream(int stream_index) const noexcept {
+        if (stream_index >= 0) {
+            for (const auto& [idx, p] : audio_stream_peaks) {
+                if (idx == stream_index && !p.empty()) return &p;
+            }
+        }
+        return audio_peaks.empty() ? nullptr : &audio_peaks;
+    }
+};
+
+struct EvaluatedClipEffects {
+    float pos_x = 0.0f;
+    float pos_y = 0.0f;
+    float scale_x = 1.0f;
+    float scale_y = 1.0f;
+    float rotation_deg = 0.0f;
+    float brightness = 0.0f;
+    float contrast = 1.0f;
+    float saturation = 1.0f;
+    float opacity = 1.0f;
+};
+
+struct ClipEffects {
+    KeyframeTrack<float> pos_x{0.0f};
+    KeyframeTrack<float> pos_y{0.0f};
+    KeyframeTrack<float> scale_x{1.0f};
+    KeyframeTrack<float> scale_y{1.0f};
+    KeyframeTrack<float> rotation_deg{0.0f};
+    KeyframeTrack<float> brightness{0.0f};
+    KeyframeTrack<float> contrast{1.0f};
+    KeyframeTrack<float> saturation{1.0f};
+    KeyframeTrack<float> opacity{1.0f};
+
+    [[nodiscard]] EvaluatedClipEffects evaluate(double clip_local_time) const noexcept;
+    [[nodiscard]] KeyframeTrack<float>* param_by_name(std::string_view name) noexcept;
+    [[nodiscard]] const KeyframeTrack<float>* param_by_name(std::string_view name) const noexcept;
+};
+
+struct Clip {
+    ClipId id = 0;
+    MediaId media_id = 0;
+    TrackId track_id = 0;
+    std::string label;
+
+    // Non-destructive timeline placement & source trim
+    double timeline_start = 0.0;
+    double in_point = 0.0;
+    double out_point = 0.0;
+
+    // Optional link to paired audio/video clip for attach/detach
+    std::optional<ClipId> linked_clip;
+
+    ClipEffects effects;
+
+    // For audio clips from multi-track containers (e.g. OBS recordings):
+    // FFmpeg stream index inside the source media (-1 = default/best audio stream).
+    int audio_stream_index = -1;
+
+    // DaVinci-style clip fades (seconds from start / before end).
+    double fade_in = 0.0;
+    double fade_out = 0.0;
+
+    [[nodiscard]] double duration() const noexcept { return out_point - in_point; }
+    [[nodiscard]] double timeline_end() const noexcept { return timeline_start + duration(); }
+    [[nodiscard]] bool contains_time(double t) const noexcept {
+        return t >= timeline_start && t < timeline_end();
+    }
+    [[nodiscard]] float fade_multiplier(double local_t) const noexcept {
+        const double dur = duration();
+        if (dur <= 1e-6) return 1.0f;
+        float m = 1.0f;
+        if (fade_in > 1e-6 && local_t < fade_in) {
+            m = static_cast<float>(local_t / fade_in);
+            if (m < 0.0f) m = 0.0f;
+        }
+        const double rem = dur - local_t;
+        if (fade_out > 1e-6 && rem < fade_out) {
+            float mo = static_cast<float>(rem / fade_out);
+            if (mo < 0.0f) mo = 0.0f;
+            if (mo < m) m = mo;
+        }
+        return m;
+    }
+};
+
+struct Track {
+    TrackId id = 0;
+    std::string name;
+    TrackType type = TrackType::Video;
+    bool muted = false;
+    bool locked = false;
+    bool sync_locked = true;
+    BlendMode blend_mode = BlendMode::Normal;
+    float opacity = 1.0f;
+    float volume = 1.0f; // audio track gain multiplier (0.0..2.0)
+    std::vector<Clip> clips;
+
+    void sort_clips();
+};
+
+struct ClipLocation {
+    Track* track = nullptr;
+    Clip* clip = nullptr;
+    size_t track_index = 0;
+    size_t clip_index = 0;
+};
+
+struct Project {
+    std::string name = "Untitled";
+    double fps = 60.0;
+    int width = 1920;
+    int height = 1200;
+
+    std::vector<MediaItem> media_bin;
+    std::vector<Track> tracks;
+
+    // Saved per-project timeline view state
+    double saved_playhead = 0.0;
+    float saved_zoom_pps = 60.0f;
+    float saved_scroll_x = 0.0f;
+    float saved_video_scroll_y = 0.0f;
+    float saved_audio_scroll_y = 0.0f;
+    float saved_video_pane_frac = 0.50f;
+
+    uint64_t next_id_counter = 1;
+    uint64_t next_id() noexcept { return next_id_counter++; }
+
+    MediaId add_media(MediaItem item);
+    TrackId add_track(std::string name, TrackType type);
+
+    [[nodiscard]] const MediaItem* find_media(MediaId id) const noexcept;
+    [[nodiscard]] Track* find_track(TrackId id) noexcept;
+    [[nodiscard]] const Track* find_track(TrackId id) const noexcept;
+    [[nodiscard]] ClipLocation find_clip(ClipId id) noexcept;
+    [[nodiscard]] double duration() const noexcept;
+};
+
+} // namespace splice::core

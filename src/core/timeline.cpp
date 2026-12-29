@@ -1,0 +1,120 @@
+#include "core/timeline.hpp"
+
+#include <algorithm>
+
+namespace splice::core {
+
+EvaluatedClipEffects ClipEffects::evaluate(double clip_local_time) const noexcept {
+    return EvaluatedClipEffects{
+        .pos_x = pos_x.evaluate(clip_local_time),
+        .pos_y = pos_y.evaluate(clip_local_time),
+        .scale_x = scale_x.evaluate(clip_local_time),
+        .scale_y = scale_y.evaluate(clip_local_time),
+        .rotation_deg = rotation_deg.evaluate(clip_local_time),
+        .brightness = brightness.evaluate(clip_local_time),
+        .contrast = contrast.evaluate(clip_local_time),
+        .saturation = saturation.evaluate(clip_local_time),
+        .opacity = opacity.evaluate(clip_local_time),
+    };
+}
+
+KeyframeTrack<float>* ClipEffects::param_by_name(std::string_view name) noexcept {
+    if (name == "pos_x") return &pos_x;
+    if (name == "pos_y") return &pos_y;
+    if (name == "scale_x") return &scale_x;
+    if (name == "scale_y") return &scale_y;
+    if (name == "rotation_deg") return &rotation_deg;
+    if (name == "brightness") return &brightness;
+    if (name == "contrast") return &contrast;
+    if (name == "saturation") return &saturation;
+    if (name == "opacity") return &opacity;
+    return nullptr;
+}
+
+const KeyframeTrack<float>* ClipEffects::param_by_name(std::string_view name) const noexcept {
+    if (name == "pos_x") return &pos_x;
+    if (name == "pos_y") return &pos_y;
+    if (name == "scale_x") return &scale_x;
+    if (name == "scale_y") return &scale_y;
+    if (name == "rotation_deg") return &rotation_deg;
+    if (name == "brightness") return &brightness;
+    if (name == "contrast") return &contrast;
+    if (name == "saturation") return &saturation;
+    if (name == "opacity") return &opacity;
+    return nullptr;
+}
+
+void Track::sort_clips() {
+    std::sort(clips.begin(), clips.end(),
+              [](const Clip& a, const Clip& b) { return a.timeline_start < b.timeline_start; });
+}
+
+MediaId Project::add_media(MediaItem item) {
+    if (item.id == 0) {
+        item.id = next_id();
+    }
+    const MediaId id = item.id;
+    media_bin.push_back(std::move(item));
+    return id;
+}
+
+TrackId Project::add_track(std::string name, TrackType type) {
+    Track t{};
+    t.id = next_id();
+    t.name = std::move(name);
+    t.type = type;
+    const TrackId id = t.id;
+    if (type == TrackType::Video) {
+        // Video tracks grow upwards: highest number at the top, V1 above audio.
+        tracks.insert(tracks.begin(), std::move(t));
+    } else {
+        // Audio tracks grow downwards: A1 below video, highest number at the bottom.
+        tracks.push_back(std::move(t));
+    }
+    return id;
+}
+
+const MediaItem* Project::find_media(MediaId id) const noexcept {
+    for (const auto& m : media_bin) {
+        if (m.id == id) return &m;
+    }
+    return nullptr;
+}
+
+Track* Project::find_track(TrackId id) noexcept {
+    for (auto& t : tracks) {
+        if (t.id == id) return &t;
+    }
+    return nullptr;
+}
+
+const Track* Project::find_track(TrackId id) const noexcept {
+    for (const auto& t : tracks) {
+        if (t.id == id) return &t;
+    }
+    return nullptr;
+}
+
+ClipLocation Project::find_clip(ClipId id) noexcept {
+    for (size_t ti = 0; ti < tracks.size(); ++ti) {
+        auto& clips = tracks[ti].clips;
+        for (size_t ci = 0; ci < clips.size(); ++ci) {
+            if (clips[ci].id == id) {
+                return ClipLocation{&tracks[ti], &clips[ci], ti, ci};
+            }
+        }
+    }
+    return {};
+}
+
+double Project::duration() const noexcept {
+    double max_end = 0.0;
+    for (const auto& t : tracks) {
+        for (const auto& c : t.clips) {
+            max_end = std::max(max_end, c.timeline_end());
+        }
+    }
+    return max_end;
+}
+
+} // namespace splice::core
