@@ -362,6 +362,10 @@ int run_splice_app(const std::string& media_path, int max_frames) {
         splice::media::EncodePath encode_path = splice::media::EncodePath::None;
         splice::media::MediaEncoder encoder;
         std::vector<uint8_t> rgba_buf;
+        uint64_t start_time_ns = 0;
+        uint64_t last_sample_ns = 0;
+        int last_sample_frame = 0;
+        double current_fps = 0.0;
     };
     ExportJob export_job;
     std::string export_status;
@@ -528,14 +532,17 @@ int run_splice_app(const std::string& media_path, int max_frames) {
             status_toast = "Unsupported media: " + path;
             return false;
         }
-        const double dur = std::max(0.5, probe.duration_seconds());
+        const bool is_img = splice::core::is_still_image_path(path);
+        const double dur = is_img ? 5.0 : std::max(0.5, probe.duration_seconds());
         const bool has_v = probe.has_video();
         const int vw = probe.video_width();
         const int vh = probe.video_height();
         probe.close();
 
         // Discover ALL audio streams (e.g. OBS recordings with Desktop + Mic/Aux tracks)
-        const auto audio_streams = splice::media::AudioPlayer::probe_audio_streams(path);
+        const auto audio_streams = is_img
+                                       ? std::vector<splice::media::AudioStreamInfo>{}
+                                       : splice::media::AudioPlayer::probe_audio_streams(path);
         const bool has_a = !audio_streams.empty();
 
         std::vector<std::pair<int, std::vector<float>>> stream_peaks;
@@ -943,7 +950,9 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                 const auto* media = project.find_media(layer.clip->media_id);
                 if (!media) continue;
 
-                const double src_t = layer.clip->in_point + local_t;
+                const double src_t = splice::core::is_still_image_path(media->path)
+                                         ? 0.0
+                                         : (layer.clip->in_point + local_t);
                 // Use per-source decoder so stacked tracks from different files never collide.
                 auto& ldec = layer_decoders[media->path];
                 if (!ldec.is_open()) {
@@ -1137,13 +1146,24 @@ int run_splice_app(const std::string& media_path, int max_frames) {
         export_job.output_path = resolved_export_path;
         export_job.encoder_name = export_job.encoder.video_encoder_name();
         export_job.encode_path = export_job.encoder.video_encode_path();
+        export_job.start_time_ns = SDL_GetTicksNS();
+        export_job.last_sample_ns = export_job.start_time_ns;
+        export_job.last_sample_frame = 0;
+        export_job.current_fps = 0.0;
         export_status = "Exporting via " + export_job.encoder_name + "...";
     };
 
     auto step_export_job = [&]() {
         if (!export_job.active) return;
 
-        if (export_job.current_frame < export_job.total_frames) {
+        // Time-budgeted batch loop: encode frames back-to-back for up to ~80 ms per UI tick
+        // instead of 1 frame per V-sync! This breaks free of the 60 Hz display cap and keeps
+        // the GPU/VCN encode/decode pipeline saturated while keeping the UI & Cancel button responsive.
+        const uint64_t batch_start_ns = SDL_GetTicksNS();
+        constexpr uint64_t kBatchBudgetNs = 80'000'000ULL;
+        bool rendered_any = false;
+
+        while (export_job.current_frame < export_job.total_frames) {
             const int i = export_job.current_frame;
             const double t = static_cast<double>(i) / export_job.fps;
             if (!compose_video_stack(t, i == 0, true)) {
@@ -1170,10 +1190,31 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                     export_job.encoder.encode_rgba_frame(
                         export_job.rgba_buf.data(), export_job.width * 4, i);
                 }
-                compute.transition_for_sample(composited);
+                rendered_any = true;
             }
             ++export_job.current_frame;
-        } else {
+            if ((SDL_GetTicksNS() - batch_start_ns) >= kBatchBudgetNs) {
+                break;
+            }
+        }
+
+        if (rendered_any && composited.is_valid()) {
+            compute.transition_for_sample(composited);
+        }
+
+        const uint64_t now_exp = SDL_GetTicksNS();
+        const double sample_dt = static_cast<double>(now_exp - export_job.last_sample_ns) * 1e-9;
+        if (sample_dt >= 0.25) {
+            const int df = export_job.current_frame - export_job.last_sample_frame;
+            const double inst_fps = static_cast<double>(df) / sample_dt;
+            export_job.current_fps = (export_job.current_fps <= 0.0)
+                                         ? inst_fps
+                                         : (export_job.current_fps * 0.7 + inst_fps * 0.3);
+            export_job.last_sample_ns = now_exp;
+            export_job.last_sample_frame = export_job.current_frame;
+        }
+
+        if (export_job.current_frame >= export_job.total_frames) {
             // Mix & encode ALL real unmuted timeline audio clips into ONE stereo AAC track
             std::vector<splice::media::ExportAudioSegment> audio_segs;
             size_t active_audio_tracks = 0;
@@ -1340,7 +1381,7 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                         if (const auto* am = project.find_media(c.media_id)) {
                             const double asrc_t = c.in_point + (tl_state.playhead - c.timeline_start);
                             const float fade_g = c.fade_multiplier(tl_state.playhead - c.timeline_start);
-                            feeds.push_back({track.id, am->path, c.audio_stream_index, asrc_t, track.volume * fade_g});
+                            feeds.push_back({track.id, c.id, am->path, c.audio_stream_index, asrc_t, track.volume * fade_g});
                         }
                         break;
                     }
@@ -1408,7 +1449,9 @@ int run_splice_app(const std::string& media_path, int max_frames) {
             } else if (active_layers.size() == 1) {
                 const auto* active = active_layers[0].clip;
                 if (const auto* vmedia = project.find_media(active->media_id)) {
-                    const double src_t = active->in_point + (tl_state.playhead - active->timeline_start);
+                    const double src_t = splice::core::is_still_image_path(vmedia->path)
+                                             ? 0.0
+                                             : (active->in_point + (tl_state.playhead - active->timeline_start));
                     const bool path_changed = settings.decode_on_main_thread
                                                   ? (active_video_path != vmedia->path || !decoder.is_open())
                                                   : (!async_decoder.is_open() || async_decoder.path() != vmedia->path);
@@ -1437,45 +1480,65 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                             }
                         }
                     } else {
+                        static splice::core::ClipId last_async_clip_id = 0;
+                        const bool clip_changed = (active->id != last_async_clip_id);
+                        const double drift_check = (last_decoded_src_time >= 0.0)
+                                                       ? (src_t - last_decoded_src_time)
+                                                       : 0.0;
                         if (path_changed) {
                             async_decoder.open(vmedia->path, true);
                             async_decoder.request_seek(src_t, true);
                             active_video_path = vmedia->path;
+                            last_async_clip_id = active->id;
+                            last_decoded_src_time = -1.0;
+                            last_scrub_target_sec = src_t;
+                            last_scrub_seek_ns = now_ticks;
+                            await_scrub_frame = true;
+                        } else if (clip_changed && !tl_state.playhead_scrubbed) {
+                            // Active clip changed (e.g. reordered/split clips sharing the same file):
+                            // flush the ring buffer and seek straight to the new clip's source time.
+                            async_decoder.request_seek(src_t, true);
+                            last_async_clip_id = active->id;
                             last_decoded_src_time = -1.0;
                             last_scrub_target_sec = src_t;
                             last_scrub_seek_ns = now_ticks;
                             await_scrub_frame = true;
                         } else if (scrub_released) {
                             async_decoder.request_seek(src_t, true);
+                            last_async_clip_id = active->id;
                             last_scrub_target_sec = src_t;
                             last_scrub_seek_ns = now_ticks;
                             await_scrub_frame = true;
                         } else if (tl_state.playhead_scrubbed && scrub_target_moved && scrub_throttle_ok) {
                             async_decoder.request_seek(src_t, false);
+                            last_async_clip_id = active->id;
+                            last_scrub_target_sec = src_t;
+                            last_scrub_seek_ns = now_ticks;
+                            await_scrub_frame = true;
+                        } else if (tl_state.playing && !await_scrub_frame && std::abs(drift_check) > 0.25) {
+                            async_decoder.request_seek(src_t, true);
+                            last_decoded_src_time = -1.0;
                             last_scrub_target_sec = src_t;
                             last_scrub_seek_ns = now_ticks;
                             await_scrub_frame = true;
                         }
 
                         // Non-blocking pop from background decode thread ring buffer:
+                        // - After a seek/clip-cut: pop the matching target frame first so no stale
+                        //   frames from the previous clip appear, then resume 1:1 try_pop_next().
                         // - During normal playback: pop sequentially (try_pop_next) for smooth 1-2-3-4 cadence.
                         // - During scrub/hold: pop ONLY the 1 frame requested by seek, then freeze!
                         splice::media::DecodedFrameInfo dinfo{};
                         bool got_async = false;
-                        if (tl_state.playing && !tl_state.playhead_scrubbed && !scrub_released) {
-                            const double drift = src_t - last_decoded_src_time;
-                            if (last_decoded_src_time >= 0.0 && drift > 0.25) {
-                                got_async = async_decoder.try_pop_for_time(src_t, frame_tol, scratch_av, &dinfo, false);
-                            } else {
-                                // Lock 1:1 to Wayland FIFO V-sync: pop 1 decoded frame per present
-                                // without comparing against noisy dt (prevents 16.65 < 16.67 judder!).
-                                got_async = async_decoder.try_pop_next(scratch_av, &dinfo);
-                            }
-                        } else if (await_scrub_frame) {
+                        if (await_scrub_frame) {
                             got_async = async_decoder.try_pop_for_time(src_t, frame_tol, scratch_av, &dinfo, true);
                             if (got_async) {
                                 await_scrub_frame = false;
                             }
+                        } else if (tl_state.playing && !tl_state.playhead_scrubbed && !scrub_released) {
+                            // Lock 1:1 to Wayland FIFO V-sync: pop 1 decoded frame per present
+                            // without comparing against noisy dt (prevents 16.65 < 16.67 judder!).
+                            got_async = async_decoder.try_pop_next(scratch_av, &dinfo);
                         }
                         if (got_async) {
                             if (import_decoded_frame(scratch_av, dinfo.pts_seconds)) {
@@ -2118,8 +2181,9 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                                           6.0f);
 
                         // Thumbnail or audio-only graphic
+                        const bool is_img = splice::core::is_still_image_path(m.path);
                         if (m.has_video) {
-                            const double sample_t = std::max(0.0, m.duration * 0.12);
+                            const double sample_t = is_img ? 0.0 : std::max(0.0, m.duration * 0.12);
                             const ImTextureID ttex = thumbs.get_or_request(m.path, sample_t);
                             if (ttex != ImTextureID_Invalid) {
                                 dl->AddImageRounded(ttex, p0, t1, ImVec2(0, 0), ImVec2(1, 1),
@@ -2145,11 +2209,13 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                             }
                         }
 
-                        // Top-left type badge (V+A / V / A)
-                        const char* badge = (m.has_video && m.has_audio) ? "V+A"
+                        // Top-left type badge (IMG / V+A / V / A)
+                        const char* badge = is_img ? "IMG"
+                                            : (m.has_video && m.has_audio) ? "V+A"
                                             : (m.has_video ? "V" : "A");
-                        const ImU32 badge_col = m.has_video ? IM_COL32(42, 162, 182, 230)
-                                                            : IM_COL32(220, 148, 52, 230);
+                        const ImU32 badge_col = is_img ? IM_COL32(150, 224, 150, 235)
+                                                : (m.has_video ? IM_COL32(42, 162, 182, 230)
+                                                               : IM_COL32(220, 148, 52, 230));
                         dl->AddRectFilled(ImVec2(p0.x + 5.0f, p0.y + 5.0f),
                                           ImVec2(p0.x + 34.0f, p0.y + 21.0f),
                                           IM_COL32(10, 13, 18, 210), 3.0f);
@@ -2185,7 +2251,8 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                             const splice::core::MediaId payload_id = m.id;
                             ImGui::SetDragDropPayload("SPLICE_MEDIA_ID", &payload_id, sizeof(payload_id));
                             if (m.has_video) {
-                                const ImTextureID ptex = thumbs.get_or_request(m.path, std::max(0.0, m.duration * 0.12));
+                                const double preview_t = is_img ? 0.0 : std::max(0.0, m.duration * 0.12);
+                                const ImTextureID ptex = thumbs.get_or_request(m.path, preview_t);
                                 if (ptex != ImTextureID_Invalid) {
                                     ImGui::Image(ptex, ImVec2(96.0f, 54.0f));
                                 }
@@ -2199,18 +2266,34 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                             if (m.has_video) {
                                 splice::ui::action_insert_from_media(project, cmd_stack, tl_state, m.id);
                             } else if (m.has_audio) {
+                                splice::core::TrackId target_at = 0;
                                 for (const auto& tr : project.tracks) {
                                     if (tr.type == splice::core::TrackType::Audio && !tr.locked) {
-                                        splice::core::Clip ac{project.next_id(), m.id, tr.id, m.name,
-                                                              tl_state.playhead, 0.0, m.duration,
-                                                              std::nullopt, {}};
-                                        cmd_stack.execute(
-                                            std::make_unique<splice::core::InsertClipCommand>(
-                                                tr.id, std::move(ac), tl_state.insert_mode),
-                                            project);
+                                        target_at = tr.id;
                                         break;
                                     }
                                 }
+                                if (target_at == 0) {
+                                    auto before = project.tracks;
+                                    int acount = 1;
+                                    for (const auto& tr : project.tracks) {
+                                        if (tr.type == splice::core::TrackType::Audio) ++acount;
+                                    }
+                                    target_at = project.add_track("A" + std::to_string(acount) + "  Audio",
+                                                                  splice::core::TrackType::Audio);
+                                    cmd_stack.execute(
+                                        std::make_unique<splice::core::ProjectSnapshotCommand>(
+                                            "Add Audio Track", before, project.tracks),
+                                        project);
+                                }
+                                splice::core::Clip ac{project.next_id(), m.id, target_at, m.name,
+                                                      tl_state.playhead, 0.0, m.duration,
+                                                      std::nullopt, {}};
+                                tl_state.selected_clip = ac.id;
+                                cmd_stack.execute(
+                                    std::make_unique<splice::core::InsertClipCommand>(
+                                        target_at, std::move(ac), tl_state.insert_mode),
+                                    project);
                             }
                         } else if (hov) {
                             ImGui::SetTooltip("%s\n%dx%d • %.2fs • %s\nDouble-click or drag to Timeline",
@@ -2409,6 +2492,31 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                         export_job.encoder.close();
                         export_job.active = false;
                         export_status = "Export cancelled.";
+                    }
+                    const double elapsed_s = static_cast<double>(SDL_GetTicksNS() - export_job.start_time_ns) * 1e-9;
+                    const double avg_fps = (elapsed_s > 0.05)
+                                               ? (static_cast<double>(export_job.current_frame) / elapsed_s)
+                                               : 0.0;
+                    const double disp_fps = (export_job.current_fps > 0.0) ? export_job.current_fps : avg_fps;
+                    const int rem_frames = std::max(0, export_job.total_frames - export_job.current_frame);
+                    if (disp_fps > 0.1) {
+                        const int eta_s = static_cast<int>(std::ceil(static_cast<double>(rem_frames) / disp_fps));
+                        const int eta_h = eta_s / 3600;
+                        const int eta_m = (eta_s / 60) % 60;
+                        const int eta_sec = eta_s % 60;
+                        if (eta_h > 0) {
+                            ImGui::TextDisabled("%.1f fps  •  ETA %d:%02d:%02d  •  Elapsed %02d:%02d",
+                                                disp_fps, eta_h, eta_m, eta_sec,
+                                                static_cast<int>(elapsed_s) / 60,
+                                                static_cast<int>(elapsed_s) % 60);
+                        } else {
+                            ImGui::TextDisabled("%.1f fps  •  ETA %02d:%02d  •  Elapsed %02d:%02d",
+                                                disp_fps, eta_m, eta_sec,
+                                                static_cast<int>(elapsed_s) / 60,
+                                                static_cast<int>(elapsed_s) % 60);
+                        }
+                    } else {
+                        ImGui::TextDisabled("Measuring export speed...");
                     }
                 } else {
                     if (ImGui::Button("Export Now", ImVec2(140.0f, 0.0f))) {

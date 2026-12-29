@@ -20,6 +20,7 @@ struct AudioStreamInfo {
 
 struct ActiveAudioFeed {
     uint64_t track_id = 0;
+    uint64_t clip_id = 0;
     std::string path;
     int stream_index = -1;
     double source_time = 0.0;

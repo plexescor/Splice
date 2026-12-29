@@ -117,6 +117,10 @@ bool MediaEncoder::init_video_stream(const ExportConfig& cfg) {
     video_ctx_->framerate = AVRational{cfg.fps, 1};
     video_ctx_->gop_size = std::max(1, cfg.fps * std::max(1, cfg.keyframe_interval_sec));
     video_ctx_->max_b_frames = 0;
+    video_ctx_->color_range = AVCOL_RANGE_MPEG;
+    video_ctx_->colorspace = AVCOL_SPC_BT709;
+    video_ctx_->color_primaries = AVCOL_PRI_BT709;
+    video_ctx_->color_trc = AVCOL_TRC_BT709;
 
     // Apply rate control (CBR / VBR / CQP)
     if (cfg.rate_control == ExportRateControl::CQP) {

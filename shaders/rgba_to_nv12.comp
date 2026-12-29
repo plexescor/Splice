@@ -9,15 +9,16 @@ layout(binding = 1, r8) uniform writeonly image2D uDstY;
 layout(binding = 2, rg8) uniform writeonly image2D uDstUV;
 
 float rgb_to_y(vec3 rgb) {
-    // BT.709 limited-range luma [16/255 .. 235/255]
-    return clamp((16.0 + 182.9 * rgb.r + 614.2 * rgb.g + 62.0 * rgb.b) / 255.0, 0.0, 1.0);
+    // BT.709 8-bit limited-range luma [16/255 .. 235/255]
+    return clamp((16.0 + 46.5594 * rgb.r + 156.6288 * rgb.g + 15.8118 * rgb.b) / 255.0,
+                 16.0 / 255.0, 235.0 / 255.0);
 }
 
 vec2 rgb_to_uv(vec3 rgb) {
-    // BT.709 limited-range chroma [16/255 .. 240/255]
-    float u = (128.0 - 100.6 * rgb.r - 339.4 * rgb.g + 440.0 * rgb.b) / 255.0;
-    float v = (128.0 + 440.0 * rgb.r - 399.6 * rgb.g - 40.4 * rgb.b) / 255.0;
-    return clamp(vec2(u, v), 0.0, 1.0);
+    // BT.709 8-bit limited-range chroma [16/255 .. 240/255]
+    float u = (128.0 - 25.6769 * rgb.r - 86.3231 * rgb.g + 112.0 * rgb.b) / 255.0;
+    float v = (128.0 + 112.0 * rgb.r - 101.7303 * rgb.g - 10.2697 * rgb.b) / 255.0;
+    return clamp(vec2(u, v), 16.0 / 255.0, 240.0 / 255.0);
 }
 
 void main() {

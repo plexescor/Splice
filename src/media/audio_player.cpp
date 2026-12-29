@@ -20,6 +20,7 @@ namespace {
 
 struct MixerSlot {
     uint64_t track_id = 0;
+    uint64_t clip_id = 0;
     std::string path;
     int stream_index = -1;
     float gain = 1.0f;
@@ -278,6 +279,7 @@ void AudioPlayer::mix_loop() {
             }
 
             // Open, update gain, or seek active slots
+            bool needs_flush = do_seek;
             for (const auto& f : feeds) {
                 auto it = slots.find(f.track_id);
                 if (it == slots.end() ||
@@ -285,16 +287,24 @@ void AudioPlayer::mix_loop() {
                     it->second->stream_index != f.stream_index) {
                     auto slot = std::make_unique<MixerSlot>();
                     slot->track_id = f.track_id;
+                    slot->clip_id = f.clip_id;
                     slot->gain = f.gain;
                     if (slot->open(f.path, f.stream_index, f.source_time, kOutSampleRate, kOutChannels)) {
                         slots[f.track_id] = std::move(slot);
+                        needs_flush = true;
                     }
                 } else {
                     it->second->gain = f.gain;
-                    if (do_seek) {
+                    const bool clip_changed = (it->second->clip_id != f.clip_id);
+                    if (do_seek || clip_changed) {
+                        it->second->clip_id = f.clip_id;
                         it->second->seek(f.source_time);
+                        if (clip_changed) needs_flush = true;
                     }
                 }
+            }
+            if (needs_flush && stream_) {
+                SDL_ClearAudioStream(stream_);
             }
         }
 

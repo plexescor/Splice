@@ -769,16 +769,42 @@ bool SplitUnderPlayheadCommand::execute(Project& project) {
     }
 
     snapshot_tracks_ = project.tracks;
+    std::vector<std::pair<ClipId, ClipId>> old_links;
+    std::vector<std::pair<ClipId, ClipId>> old_to_right;
+    for (const ClipId cid : to_split) {
+        if (const auto loc = project.find_clip(cid); loc.clip && loc.clip->linked_clip.has_value()) {
+            old_links.emplace_back(cid, *loc.clip->linked_clip);
+        }
+    }
+
     bool any_split = false;
     for (const ClipId cid : to_split) {
         ClipId right_id = 0;
         if (split_single_clip_at(project, cid, playhead_, right_id)) {
+            old_to_right.emplace_back(cid, right_id);
             any_split = true;
         }
     }
     if (!any_split) {
         project.tracks = snapshot_tracks_;
         return false;
+    }
+
+    // Preserve all links between split clips on their new right-hand halves
+    auto lookup_right = [&](ClipId old_id) -> ClipId {
+        for (const auto& [oid, rid] : old_to_right) {
+            if (oid == old_id) return rid;
+        }
+        return 0;
+    };
+    for (const auto& [old_id, old_partner] : old_links) {
+        const ClipId ra = lookup_right(old_id);
+        const ClipId rb = lookup_right(old_partner);
+        if (ra != 0 && rb != 0) {
+            if (auto rloc = project.find_clip(ra); rloc.clip) {
+                rloc.clip->linked_clip = rb;
+            }
+        }
     }
 
     has_snapshot_ = true;

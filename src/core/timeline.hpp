@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cctype>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -9,6 +10,18 @@
 #include "core/keyframe.hpp"
 
 namespace splice::core {
+
+[[nodiscard]] inline bool is_still_image_path(std::string_view path) noexcept {
+    const auto dot = path.rfind('.');
+    if (dot == std::string_view::npos) return false;
+    std::string ext;
+    ext.reserve(path.size() - dot);
+    for (char ch : path.substr(dot)) {
+        ext.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+    }
+    return ext == ".png" || ext == ".jpg" || ext == ".jpeg" ||
+           ext == ".webp" || ext == ".bmp" || ext == ".tif" || ext == ".tiff";
+}
 
 using MediaId = uint64_t;
 using TrackId = uint64_t;

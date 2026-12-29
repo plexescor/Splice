@@ -192,8 +192,13 @@ bool action_split(core::Project& project, core::CommandStack& commands, Timeline
         }
         if (!to_split.empty()) {
             auto before = project.tracks;
-            std::vector<std::pair<core::ClipId, core::ClipId>> right_pairs;
-            core::ClipId right_primary = 0;
+            std::unordered_map<core::ClipId, core::ClipId> old_links;
+            std::unordered_map<core::ClipId, core::ClipId> old_to_right;
+            for (const auto cid : to_split) {
+                if (const auto loc = project.find_clip(cid); loc.clip && loc.clip->linked_clip.has_value()) {
+                    old_links.emplace(cid, *loc.clip->linked_clip);
+                }
+            }
             for (const auto cid : to_split) {
                 auto loc = project.find_clip(cid);
                 if (!loc.clip || loc.track->locked) continue;
@@ -204,26 +209,18 @@ bool action_split(core::Project& project, core::CommandStack& commands, Timeline
                 right.in_point = loc.clip->in_point + local_split;
                 right.linked_clip.reset();
                 loc.clip->out_point = right.in_point;
-                if (loc.track->type == core::TrackType::Video) {
-                    right_primary = right.id;
-                } else {
-                    right_pairs.emplace_back(loc.clip->id, right.id);
-                }
+                old_to_right.emplace(loc.clip->id, right.id);
                 loc.track->clips.push_back(std::move(right));
                 loc.track->sort_clips();
             }
-            // Re-link right halves if the original group was linked
-            if (group.size() > 1 && right_primary != 0) {
-                bool first_a = true;
-                for (const auto& [la, ra] : right_pairs) {
-                    if (auto rl = project.find_clip(ra); rl.clip) {
-                        rl.clip->linked_clip = right_primary;
-                    }
-                    if (first_a) {
-                        if (auto vl = project.find_clip(right_primary); vl.clip) {
-                            vl.clip->linked_clip = ra;
-                        }
-                        first_a = false;
+            // Preserve the exact link topology on the new right-hand halves
+            // (works for V+A, V+A1+A2+A3, A+A, and multi-hop chains).
+            for (const auto& [old_id, old_partner] : old_links) {
+                const auto it_a = old_to_right.find(old_id);
+                const auto it_b = old_to_right.find(old_partner);
+                if (it_a != old_to_right.end() && it_b != old_to_right.end()) {
+                    if (auto rl = project.find_clip(it_a->second); rl.clip) {
+                        rl.clip->linked_clip = it_b->second;
                     }
                 }
             }
@@ -1012,7 +1009,9 @@ void draw_timeline_panel(core::Project& project,
                         dl->PushClipRect(cmin, cmax, true);
                         for (float tx = cmin.x; tx < cmax.x; tx += thumb_w) {
                             const float u = std::clamp((tx - cmin.x) / std::max(1.0f, cmax.x - cmin.x), 0.0f, 1.0f);
-                            const double src_t = clip.in_point + u * clip.duration();
+                            const double src_t = core::is_still_image_path(media->path)
+                                                     ? 0.0
+                                                     : (clip.in_point + u * clip.duration());
                             const ImTextureID ttex = thumbs->get_or_request(media->path, src_t);
                             if (ttex != ImTextureID_Invalid) {
                                 dl->AddImage(ttex, ImVec2(tx, cmin.y),
@@ -1323,6 +1322,65 @@ void draw_timeline_panel(core::Project& project,
                                 IM_COL32(226, 154, 58, 220), 4.0f, 0, 1.5f);
                     dl->AddText(ImVec2(timeline_x0 + 12.0f, ny0 + 8.0f),
                                 IM_COL32(252, 236, 206, 245), "+ Drop to create New Audio Track");
+                } else if (is_vid && mouse.y >= body_y0 && mouse.y < div_y0) {
+                    float ty = v_top_y;
+                    for (size_t idx = 0; idx < video_indices.size(); ++idx) {
+                        const size_t ti = video_indices[idx];
+                        const float y_hi = (idx + 1 == video_indices.size())
+                                               ? div_y0
+                                               : (ty + kTrackHeight + kTrackGap);
+                        if (mouse.y >= ty && mouse.y < y_hi &&
+                            !project.tracks[ti].locked &&
+                            project.tracks[ti].id != dloc.track->id) {
+                            const float ry0 = std::max(body_y0, ty + 2.0f);
+                            const float ry1 = std::min(div_y0, ty + kTrackHeight - 2.0f);
+                            dl->AddRectFilled(ImVec2(timeline_x0, ry0),
+                                              ImVec2(timeline_x0 + timeline_w, ry1),
+                                              IM_COL32(62, 184, 204, 38), 4.0f);
+                            dl->AddRect(ImVec2(timeline_x0, ry0),
+                                        ImVec2(timeline_x0 + timeline_w, ry1),
+                                        IM_COL32(62, 184, 204, 200), 4.0f, 0, 1.5f);
+                            const float gx0 = std::max(timeline_x0,
+                                timeline_x0 + static_cast<float>(drag_preview_start * state.pixels_per_second) - state.scroll_x);
+                            const float gx1 = std::min(timeline_x0 + timeline_w,
+                                timeline_x0 + static_cast<float>((drag_preview_start + drag_clip_dur) * state.pixels_per_second) - state.scroll_x);
+                            if (gx1 > gx0 + 2.0f) {
+                                dl->AddRectFilled(ImVec2(gx0, ry0 + 2.0f), ImVec2(gx1, ry1 - 2.0f),
+                                                  IM_COL32(62, 184, 204, 90), 4.0f);
+                            }
+                            break;
+                        }
+                        ty += kTrackHeight + kTrackGap;
+                    }
+                } else if (!is_vid && mouse.y >= audio_y0 && mouse.y <= audio_y1) {
+                    float ty = audio_y0 + 2.0f - state.audio_scroll_y;
+                    for (size_t idx = 0; idx < audio_indices.size(); ++idx) {
+                        const size_t ti = audio_indices[idx];
+                        const float y_lo = (idx == 0) ? audio_y0 : ty;
+                        const float y_hi = ty + kTrackHeight + kTrackGap;
+                        if (mouse.y >= y_lo && mouse.y < y_hi &&
+                            !project.tracks[ti].locked &&
+                            project.tracks[ti].id != dloc.track->id) {
+                            const float ry0 = std::max(audio_y0, ty + 2.0f);
+                            const float ry1 = std::min(audio_y1, ty + kTrackHeight - 2.0f);
+                            dl->AddRectFilled(ImVec2(timeline_x0, ry0),
+                                              ImVec2(timeline_x0 + timeline_w, ry1),
+                                              IM_COL32(226, 154, 58, 38), 4.0f);
+                            dl->AddRect(ImVec2(timeline_x0, ry0),
+                                        ImVec2(timeline_x0 + timeline_w, ry1),
+                                        IM_COL32(226, 154, 58, 200), 4.0f, 0, 1.5f);
+                            const float gx0 = std::max(timeline_x0,
+                                timeline_x0 + static_cast<float>(drag_preview_start * state.pixels_per_second) - state.scroll_x);
+                            const float gx1 = std::min(timeline_x0 + timeline_w,
+                                timeline_x0 + static_cast<float>((drag_preview_start + drag_clip_dur) * state.pixels_per_second) - state.scroll_x);
+                            if (gx1 > gx0 + 2.0f) {
+                                dl->AddRectFilled(ImVec2(gx0, ry0 + 2.0f), ImVec2(gx1, ry1 - 2.0f),
+                                                  IM_COL32(226, 154, 58, 90), 4.0f);
+                            }
+                            break;
+                        }
+                        ty += kTrackHeight + kTrackGap;
+                    }
                 }
             }
         } else {
@@ -1342,8 +1400,12 @@ void draw_timeline_panel(core::Project& project,
                     want_new_track = true;
                 } else if (is_vid && mouse.y >= body_y0 && mouse.y < div_y0) {
                     float ty = v_top_y;
-                    for (size_t ti : video_indices) {
-                        if (mouse.y >= ty && mouse.y < ty + kTrackHeight + kTrackGap &&
+                    for (size_t idx = 0; idx < video_indices.size(); ++idx) {
+                        const size_t ti = video_indices[idx];
+                        const float y_hi = (idx + 1 == video_indices.size())
+                                               ? div_y0
+                                               : (ty + kTrackHeight + kTrackGap);
+                        if (mouse.y >= ty && mouse.y < y_hi &&
                             !project.tracks[ti].locked) {
                             target_tid = project.tracks[ti].id;
                             break;
@@ -1352,8 +1414,11 @@ void draw_timeline_panel(core::Project& project,
                     }
                 } else if (!is_vid && mouse.y >= audio_y0 && mouse.y <= audio_y1) {
                     float ty = audio_y0 + 2.0f - state.audio_scroll_y;
-                    for (size_t ti : audio_indices) {
-                        if (mouse.y >= ty && mouse.y < ty + kTrackHeight + kTrackGap &&
+                    for (size_t idx = 0; idx < audio_indices.size(); ++idx) {
+                        const size_t ti = audio_indices[idx];
+                        const float y_lo = (idx == 0) ? audio_y0 : ty;
+                        const float y_hi = ty + kTrackHeight + kTrackGap;
+                        if (mouse.y >= y_lo && mouse.y < y_hi &&
                             !project.tracks[ti].locked) {
                             target_tid = project.tracks[ti].id;
                             break;
@@ -1364,10 +1429,25 @@ void draw_timeline_panel(core::Project& project,
 
                 if (want_new_track || (target_tid.has_value() && *target_tid != dloc.track->id)) {
                     auto before = project.tracks;
+                    const auto group = collect_linked_group(project, drag_clip_id);
+                    const double dx_sec = drag_preview_start - drag_start_orig;
                     core::Clip moved = *dloc.clip;
                     moved.timeline_start = drag_preview_start;
                     dloc.track->clips.erase(
                         dloc.track->clips.begin() + static_cast<ptrdiff_t>(dloc.clip_index));
+
+                    // Keep linked siblings horizontally aligned when moving vertically
+                    if (group.size() > 1 && std::abs(dx_sec) > 1e-3) {
+                        for (auto& tr : project.tracks) {
+                            if (tr.locked) continue;
+                            for (auto& c : tr.clips) {
+                                if (group.count(c.id) > 0 && c.id != moved.id) {
+                                    c.timeline_start = std::max(0.0, c.timeline_start + dx_sec);
+                                }
+                            }
+                            tr.sort_clips();
+                        }
+                    }
 
                     core::TrackId dst_id = 0;
                     if (want_new_track) {
@@ -1570,32 +1650,41 @@ void draw_timeline_panel(core::Project& project,
                         vt->sort_clips();
                     }
                 } else if (media->has_audio) {
-                    const core::TrackId at_id = [&]() -> core::TrackId {
-                        if (!drop_new_audio && in_audio_pane) {
-                            float ty = audio_y0 + 2.0f - state.audio_scroll_y;
-                            for (size_t ti : audio_indices) {
-                                if (mouse.y >= ty && mouse.y < ty + kTrackHeight + kTrackGap &&
-                                    !project.tracks[ti].locked) {
-                                    return project.tracks[ti].id;
+                    const size_t n_streams = std::max<size_t>(1, media->audio_stream_peaks.size());
+                    for (size_t si = 0; si < n_streams; ++si) {
+                        const core::TrackId at_id = [&]() -> core::TrackId {
+                            if (si == 0 && !drop_new_audio && in_audio_pane) {
+                                float ty = audio_y0 + 2.0f - state.audio_scroll_y;
+                                for (size_t ti : audio_indices) {
+                                    if (mouse.y >= ty && mouse.y < ty + kTrackHeight + kTrackGap &&
+                                        !project.tracks[ti].locked) {
+                                        return project.tracks[ti].id;
+                                    }
+                                    ty += kTrackHeight + kTrackGap;
                                 }
-                                ty += kTrackHeight + kTrackGap;
                             }
+                            return find_or_create_audio_track();
+                        }();
+                        core::Clip ac{};
+                        ac.id = project.next_id();
+                        ac.media_id = media->id;
+                        ac.track_id = at_id;
+                        ac.label = (n_streams > 1)
+                                       ? (media->name + " [Track " + std::to_string(si + 1) + "]")
+                                       : media->name;
+                        ac.timeline_start = drop_t;
+                        ac.in_point = 0.0;
+                        ac.out_point = dur;
+                        ac.audio_stream_index =
+                            media->audio_stream_peaks.empty() ? -1 : media->audio_stream_peaks[si].first;
+                        if (si == 0) {
+                            state.selected_clip = ac.id;
+                            state.second_selected_clip.reset();
                         }
-                        return find_or_create_audio_track();
-                    }();
-                    core::Clip ac{};
-                    ac.id = project.next_id();
-                    ac.media_id = media->id;
-                    ac.track_id = at_id;
-                    ac.label = media->name;
-                    ac.timeline_start = drop_t;
-                    ac.in_point = 0.0;
-                    ac.out_point = dur;
-                    state.selected_clip = ac.id;
-                    state.second_selected_clip.reset();
-                    if (auto* at = project.find_track(at_id)) {
-                        at->clips.push_back(std::move(ac));
-                        at->sort_clips();
+                        if (auto* at = project.find_track(at_id)) {
+                            at->clips.push_back(std::move(ac));
+                            at->sort_clips();
+                        }
                     }
                 }
 
