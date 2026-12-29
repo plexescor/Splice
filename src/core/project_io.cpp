@@ -143,6 +143,25 @@ bool save_project(const Project& project, const std::string& path, std::string* 
                 << c.fade_in << '|'
                 << c.fade_out << '\n';
 
+            if (c.kind != ClipKind::Media || c.transition_in != TransitionKind::None ||
+                c.transition_out != TransitionKind::None || c.blur_strength > 0.0f ||
+                c.vignette_strength > 0.0f) {
+                const auto& tp = c.text_props;
+                out << "CLIPEXT|"
+                    << static_cast<int>(c.kind) << '|'
+                    << escape_field(tp.text) << '|'
+                    << escape_field(tp.subtitle) << '|'
+                    << escape_field(tp.font_name) << '|'
+                    << tp.font_size << '|'
+                    << tp.color[0] << '|' << tp.color[1] << '|' << tp.color[2] << '|' << tp.color[3] << '|'
+                    << tp.bg_color[0] << '|' << tp.bg_color[1] << '|' << tp.bg_color[2] << '|' << tp.bg_color[3] << '|'
+                    << tp.accent_color[0] << '|' << tp.accent_color[1] << '|' << tp.accent_color[2] << '|' << tp.accent_color[3] << '|'
+                    << (tp.bg_enabled ? 1 : 0) << '|'
+                    << static_cast<int>(c.transition_in) << '|' << c.transition_in_dur << '|'
+                    << static_cast<int>(c.transition_out) << '|' << c.transition_out_dur << '|'
+                    << c.blur_strength << '|' << c.vignette_strength << '|' << c.vignette_radius << '\n';
+            }
+
             write_keyframe_track(out, "pos_x", c.effects.pos_x);
             write_keyframe_track(out, "pos_y", c.effects.pos_y);
             write_keyframe_track(out, "scale_x", c.effects.scale_x);
@@ -228,6 +247,25 @@ bool load_project(const std::string& path, Project& out_project, std::string* ou
             if (f.size() >= 11) c.fade_in = std::stod(f[10]);
             if (f.size() >= 12) c.fade_out = std::stod(f[11]);
             proj.tracks.back().clips.push_back(std::move(c));
+        } else if (f[0] == "CLIPEXT" && f.size() >= 25 &&
+                   !proj.tracks.empty() && !proj.tracks.back().clips.empty()) {
+            auto& c = proj.tracks.back().clips.back();
+            c.kind = static_cast<ClipKind>(std::clamp(std::stoi(f[1]), 0, 3));
+            c.text_props.text = unescape_field(f[2]);
+            c.text_props.subtitle = unescape_field(f[3]);
+            c.text_props.font_name = unescape_field(f[4]);
+            c.text_props.font_size = std::stof(f[5]);
+            for (int k = 0; k < 4; ++k) c.text_props.color[k] = std::stof(f[6 + k]);
+            for (int k = 0; k < 4; ++k) c.text_props.bg_color[k] = std::stof(f[10 + k]);
+            for (int k = 0; k < 4; ++k) c.text_props.accent_color[k] = std::stof(f[14 + k]);
+            c.text_props.bg_enabled = (f[18] != "0");
+            c.transition_in = static_cast<TransitionKind>(std::clamp(std::stoi(f[19]), 0, 3));
+            c.transition_in_dur = std::max(0.0, std::stod(f[20]));
+            c.transition_out = static_cast<TransitionKind>(std::clamp(std::stoi(f[21]), 0, 3));
+            c.transition_out_dur = std::max(0.0, std::stod(f[22]));
+            c.blur_strength = std::clamp(std::stof(f[23]), 0.0f, 1.0f);
+            c.vignette_strength = std::clamp(std::stof(f[24]), 0.0f, 1.0f);
+            if (f.size() >= 26) c.vignette_radius = std::clamp(std::stof(f[25]), 0.1f, 1.2f);
         } else if (f[0] == "KFTRACK" && f.size() >= 3 &&
                    !proj.tracks.empty() && !proj.tracks.back().clips.empty()) {
             auto& c = proj.tracks.back().clips.back();

@@ -364,6 +364,52 @@ bool MediaEncoder::encode_rgba_frame(const uint8_t* rgba_data, int rgba_stride, 
     return write_packets(video_ctx_, video_stream_);
 }
 
+bool MediaEncoder::encode_nv12_frame(const uint8_t* y_data, int y_stride,
+                                     const uint8_t* uv_data, int uv_stride,
+                                     int64_t frame_index) {
+    if (!video_ctx_ || !sw_frame_ || !y_data || !uv_data) {
+        return false;
+    }
+    // Software encode expects YUV420P; fallback cleanly via RGBA isn't available here.
+    if (video_path_ != EncodePath::Vaapi || !hw_frame_ || !hw_frames_ctx_) {
+        return false;
+    }
+
+    av_frame_make_writable(sw_frame_);
+    const int h = cfg_.height;
+    const int w = cfg_.width;
+    const int uv_h = h / 2;
+
+    // Copy GPU-computed NV12 planes directly into the VAAPI transfer frame (zero sws_scale!).
+    for (int y = 0; y < h; ++y) {
+        std::memcpy(sw_frame_->data[0] + y * sw_frame_->linesize[0],
+                    y_data + y * y_stride, static_cast<size_t>(w));
+    }
+    for (int y = 0; y < uv_h; ++y) {
+        std::memcpy(sw_frame_->data[1] + y * sw_frame_->linesize[1],
+                    uv_data + y * uv_stride, static_cast<size_t>(w));
+    }
+
+    av_frame_unref(hw_frame_);
+    if (av_hwframe_get_buffer(hw_frames_ctx_, hw_frame_, 0) < 0) {
+        last_error_ = "av_hwframe_get_buffer failed";
+        return false;
+    }
+    // Try direct VAAPI surface write-transfer from the GPU-written NV12 planes.
+    const int tx = av_hwframe_transfer_data(hw_frame_, sw_frame_, 0);
+    if (tx < 0) {
+        last_error_ = "av_hwframe_transfer_data(nv12) failed: " + av_error_string(tx);
+        return false;
+    }
+    hw_frame_->pts = frame_index;
+    const int err = avcodec_send_frame(video_ctx_, hw_frame_);
+    if (err < 0) {
+        last_error_ = "avcodec_send_frame(vaapi nv12) failed: " + av_error_string(err);
+        return false;
+    }
+    return write_packets(video_ctx_, video_stream_);
+}
+
 bool MediaEncoder::encode_timeline_audio(const std::vector<ExportAudioSegment>& segments,
                                          double total_duration_sec,
                                          bool mix_all) {

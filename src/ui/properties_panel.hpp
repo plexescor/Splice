@@ -3,6 +3,7 @@
 #include "core/commands.hpp"
 #include "core/timeline.hpp"
 #include "gfx/compute_pipeline.hpp"
+#include "gfx/font_registry.hpp"
 #include "ui/svg_icons.hpp"
 #include "ui/timeline_panel.hpp"
 
@@ -23,6 +24,7 @@ PropertiesPanelResult draw_properties_panel(core::Project& project,
                                             float& rotation_deg,
                                             gfx::CompositeParams& cp,
                                             const SvgIconSet* icons = nullptr,
-                                            bool* p_open = nullptr);
+                                            bool* p_open = nullptr,
+                                            const gfx::FontRegistry* fonts = nullptr);
 
 } // namespace splice::ui

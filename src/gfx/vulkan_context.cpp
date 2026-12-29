@@ -707,10 +707,14 @@ bool VulkanContext::create_swapchain() {
         sci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     }
 
+    // Strict Wayland V-sync (FIFO) locks presentation 1:1 to the monitor refresh
+    // rate — eliminating software-timer/MAILBOX phase beat (matches mpv's pacing).
     sci.preTransform = caps.currentTransform;
     sci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
     sci.presentMode = VK_PRESENT_MODE_FIFO_KHR;
     sci.clipped = VK_TRUE;
+
+    std::println("[vulkan] Present mode: FIFO (Wayland V-sync)");
 
     const VkResult res = vkCreateSwapchainKHR(device_, &sci, nullptr, &swapchain_);
     if (res != VK_SUCCESS) {
@@ -902,7 +906,8 @@ bool VulkanContext::draw_clear_frame(float r, float g, float b, float a) {
 }
 
 bool VulkanContext::render_frame(float r, float g, float b, float a,
-                                 const std::function<void(VkCommandBuffer)>& record_in_pass) {
+                                 const std::function<void(VkCommandBuffer)>& record_in_pass,
+                                 const std::function<void(VkCommandBuffer)>& record_pre_pass) {
     if (framebuffer_resized_) {
         if (!recreate_swapchain()) {
             return true;
@@ -945,6 +950,10 @@ bool VulkanContext::render_frame(float r, float g, float b, float a,
     rpbi.renderArea.extent = swapchain_extent_;
     rpbi.clearValueCount = 1;
     rpbi.pClearValues = &clear_value;
+
+    if (record_pre_pass) {
+        record_pre_pass(cmd);
+    }
 
     vkCmdBeginRenderPass(cmd, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
     if (record_in_pass) {

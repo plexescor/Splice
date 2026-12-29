@@ -1,0 +1,50 @@
+#version 450
+
+// Converts composited RGBA8 image into BT.709 limited-range NV12 planes
+// directly on the GPU in unified memory (skipping CPU RGBA readback + sws_scale).
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(binding = 0, rgba8) uniform readonly image2D uSrcRgba;
+layout(binding = 1, r8) uniform writeonly image2D uDstY;
+layout(binding = 2, rg8) uniform writeonly image2D uDstUV;
+
+float rgb_to_y(vec3 rgb) {
+    // BT.709 limited-range luma [16/255 .. 235/255]
+    return clamp((16.0 + 182.9 * rgb.r + 614.2 * rgb.g + 62.0 * rgb.b) / 255.0, 0.0, 1.0);
+}
+
+vec2 rgb_to_uv(vec3 rgb) {
+    // BT.709 limited-range chroma [16/255 .. 240/255]
+    float u = (128.0 - 100.6 * rgb.r - 339.4 * rgb.g + 440.0 * rgb.b) / 255.0;
+    float v = (128.0 + 440.0 * rgb.r - 399.6 * rgb.g - 40.4 * rgb.b) / 255.0;
+    return clamp(vec2(u, v), 0.0, 1.0);
+}
+
+void main() {
+    ivec2 uv_coord = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 uv_size = imageSize(uDstUV);
+    if (uv_coord.x >= uv_size.x || uv_coord.y >= uv_size.y) {
+        return;
+    }
+
+    ivec2 src_size = imageSize(uSrcRgba);
+    ivec2 p0 = uv_coord * 2;
+    ivec2 p1 = min(p0 + ivec2(1, 0), src_size - 1);
+    ivec2 p2 = min(p0 + ivec2(0, 1), src_size - 1);
+    ivec2 p3 = min(p0 + ivec2(1, 1), src_size - 1);
+
+    vec3 c0 = imageLoad(uSrcRgba, p0).rgb;
+    vec3 c1 = imageLoad(uSrcRgba, p1).rgb;
+    vec3 c2 = imageLoad(uSrcRgba, p2).rgb;
+    vec3 c3 = imageLoad(uSrcRgba, p3).rgb;
+
+    imageStore(uDstY, p0, vec4(rgb_to_y(c0), 0.0, 0.0, 1.0));
+    if (p0.x + 1 < src_size.x) imageStore(uDstY, p1, vec4(rgb_to_y(c1), 0.0, 0.0, 1.0));
+    if (p0.y + 1 < src_size.y) imageStore(uDstY, p2, vec4(rgb_to_y(c2), 0.0, 0.0, 1.0));
+    if (p0.x + 1 < src_size.x && p0.y + 1 < src_size.y) {
+        imageStore(uDstY, p3, vec4(rgb_to_y(c3), 0.0, 0.0, 1.0));
+    }
+
+    vec3 avg = (c0 + c1 + c2 + c3) * 0.25;
+    imageStore(uDstUV, uv_coord, vec4(rgb_to_uv(avg), 0.0, 1.0));
+}

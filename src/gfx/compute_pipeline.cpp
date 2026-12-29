@@ -102,7 +102,7 @@ void RenderTarget::destroy() {
 }
 
 bool RenderTarget::create(VulkanContext& vk, uint32_t width, uint32_t height,
-                          std::string* out_error) {
+                          std::string* out_error, VkFormat format) {
     destroy();
 
     auto set_err = [&](std::string msg) {
@@ -113,7 +113,7 @@ bool RenderTarget::create(VulkanContext& vk, uint32_t width, uint32_t height,
     VkImageCreateInfo ici{};
     ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     ici.imageType = VK_IMAGE_TYPE_2D;
-    ici.format = VK_FORMAT_R8G8B8A8_UNORM;
+    ici.format = format;
     ici.extent = {width, height, 1};
     ici.mipLevels = 1;
     ici.arrayLayers = 1;
@@ -138,7 +138,7 @@ bool RenderTarget::create(VulkanContext& vk, uint32_t width, uint32_t height,
     ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
     ivci.image = image;
     ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    ivci.format = VK_FORMAT_R8G8B8A8_UNORM;
+    ivci.format = format;
     ivci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     ivci.subresourceRange.baseMipLevel = 0;
     ivci.subresourceRange.levelCount = 1;
@@ -184,6 +184,18 @@ void RenderTarget::clear_cpu(uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
     }
 }
 
+bool RenderTarget::mapped_plane(const uint8_t*& out_ptr, int& out_row_pitch) const {
+    if (!vk_ || !is_valid() || !alloc_info_.pMappedData) {
+        return false;
+    }
+    VkImageSubresource sub{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
+    VkSubresourceLayout layout{};
+    vkGetImageSubresourceLayout(vk_->device(), image_, &sub, &layout);
+    out_ptr = static_cast<const uint8_t*>(alloc_info_.pMappedData) + layout.offset;
+    out_row_pitch = static_cast<int>(layout.rowPitch);
+    return true;
+}
+
 bool RenderTarget::readback_rgba(std::vector<uint8_t>& out_rgba, std::string* out_error) const {
     if (!is_valid() || !alloc_info_.pMappedData) {
         if (out_error) *out_error = "RenderTarget is not mapped";
@@ -223,6 +235,17 @@ void ComputePipeline::shutdown() {
     if (comp_pipeline_ != VK_NULL_HANDLE) vkDestroyPipeline(dev, comp_pipeline_, nullptr);
     if (comp_pipeline_layout_ != VK_NULL_HANDLE) vkDestroyPipelineLayout(dev, comp_pipeline_layout_, nullptr);
     if (comp_set_layout_ != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(dev, comp_set_layout_, nullptr);
+    if (nv12_pipeline_ != VK_NULL_HANDLE) vkDestroyPipeline(dev, nv12_pipeline_, nullptr);
+    if (nv12_pipeline_layout_ != VK_NULL_HANDLE) vkDestroyPipelineLayout(dev, nv12_pipeline_layout_, nullptr);
+    if (nv12_set_layout_ != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(dev, nv12_set_layout_, nullptr);
+    for (int slot = 0; slot < 2; ++slot) {
+        for (VkImageView v : retired_views_[slot]) {
+            if (v != VK_NULL_HANDLE) vkDestroyImageView(dev, v, nullptr);
+        }
+        retired_views_[slot].clear();
+        preview_sets_[slot][0] = VK_NULL_HANDLE;
+        preview_sets_[slot][1] = VK_NULL_HANDLE;
+    }
     if (desc_pool_ != VK_NULL_HANDLE) vkDestroyDescriptorPool(dev, desc_pool_, nullptr);
     if (linear_sampler_ != VK_NULL_HANDLE) vkDestroySampler(dev, linear_sampler_, nullptr);
 
@@ -232,6 +255,9 @@ void ComputePipeline::shutdown() {
     comp_pipeline_ = VK_NULL_HANDLE;
     comp_pipeline_layout_ = VK_NULL_HANDLE;
     comp_set_layout_ = VK_NULL_HANDLE;
+    nv12_pipeline_ = VK_NULL_HANDLE;
+    nv12_pipeline_layout_ = VK_NULL_HANDLE;
+    nv12_set_layout_ = VK_NULL_HANDLE;
     desc_pool_ = VK_NULL_HANDLE;
     linear_sampler_ = VK_NULL_HANDLE;
     vk_ = nullptr;
@@ -299,6 +325,8 @@ bool ComputePipeline::initialize(VulkanContext& vk, const std::string& shader_di
         shutdown();
         return false;
     }
+    // Optional GPU RGBA->NV12 shader for direct VAAPI encode (non-fatal if absent)
+    create_nv12_pipeline(shader_dir + "/rgba_to_nv12.comp.spv", nullptr);
 
     return true;
 }
@@ -579,6 +607,123 @@ bool ComputePipeline::run_composite(const RenderTarget& base, const RenderTarget
     return ok;
 }
 
+bool ComputePipeline::create_nv12_pipeline(const std::string& spv_path,
+                                           std::string* out_error) {
+    std::array<VkDescriptorSetLayoutBinding, 3> bindings{};
+    bindings[0] = {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+    bindings[1] = {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+    bindings[2] = {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+
+    VkDescriptorSetLayoutCreateInfo dslci{};
+    dslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    dslci.bindingCount = static_cast<uint32_t>(bindings.size());
+    dslci.pBindings = bindings.data();
+    if (vkCreateDescriptorSetLayout(vk_->device(), &dslci, nullptr, &nv12_set_layout_) != VK_SUCCESS) {
+        if (out_error) *out_error = "vkCreateDescriptorSetLayout(rgba_to_nv12) failed";
+        return false;
+    }
+
+    VkPipelineLayoutCreateInfo plci{};
+    plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    plci.setLayoutCount = 1;
+    plci.pSetLayouts = &nv12_set_layout_;
+    if (vkCreatePipelineLayout(vk_->device(), &plci, nullptr, &nv12_pipeline_layout_) != VK_SUCCESS) {
+        if (out_error) *out_error = "vkCreatePipelineLayout(rgba_to_nv12) failed";
+        return false;
+    }
+
+    VkShaderModule mod = VK_NULL_HANDLE;
+    if (!create_shader_module(spv_path, mod, out_error)) {
+        return false;
+    }
+
+    VkComputePipelineCreateInfo cpci{};
+    cpci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    cpci.layout = nv12_pipeline_layout_;
+    cpci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    cpci.stage.module = mod;
+    cpci.stage.pName = "main";
+
+    const VkResult res = vkCreateComputePipelines(vk_->device(), VK_NULL_HANDLE, 1, &cpci, nullptr, &nv12_pipeline_);
+    vkDestroyShaderModule(vk_->device(), mod, nullptr);
+    if (res != VK_SUCCESS) {
+        if (out_error) *out_error = "vkCreateComputePipelines(rgba_to_nv12) failed";
+        return false;
+    }
+    return true;
+}
+
+bool ComputePipeline::run_rgba_to_nv12(const RenderTarget& src_rgba,
+                                       const RenderTarget& dst_y,
+                                       const RenderTarget& dst_uv,
+                                       std::string* out_error) {
+    if (!has_nv12_pipeline() || !src_rgba.is_valid() || !dst_y.is_valid() || !dst_uv.is_valid()) {
+        if (out_error) *out_error = "Invalid nv12 pipeline/src/dst";
+        return false;
+    }
+
+    VkDevice dev = vk_->device();
+    VkDescriptorSetAllocateInfo dsai{};
+    dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    dsai.descriptorPool = desc_pool_;
+    dsai.descriptorSetCount = 1;
+    dsai.pSetLayouts = &nv12_set_layout_;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    vkAllocateDescriptorSets(dev, &dsai, &set);
+
+    VkDescriptorImageInfo di0{VK_NULL_HANDLE, src_rgba.view(), VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo di1{VK_NULL_HANDLE, dst_y.view(), VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo di2{VK_NULL_HANDLE, dst_uv.view(), VK_IMAGE_LAYOUT_GENERAL};
+
+    std::array<VkWriteDescriptorSet, 3> writes{};
+    writes[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 0, 0, 1,
+                 VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &di0, nullptr, nullptr};
+    writes[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 1, 0, 1,
+                 VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &di1, nullptr, nullptr};
+    writes[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 2, 0, 1,
+                 VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &di2, nullptr, nullptr};
+    vkUpdateDescriptorSets(dev, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
+
+    const uint32_t gx = (dst_uv.width() + 15) / 16;
+    const uint32_t gy = (dst_uv.height() + 15) / 16;
+
+    const bool ok = vk_->execute_immediate([&](VkCommandBuffer cmd) {
+        transition_image(cmd, src_rgba.image(),
+                         VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+                         VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        transition_image(cmd, dst_y.image(),
+                         VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                         0, VK_ACCESS_SHADER_WRITE_BIT,
+                         VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        transition_image(cmd, dst_uv.image(),
+                         VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                         0, VK_ACCESS_SHADER_WRITE_BIT,
+                         VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, nv12_pipeline_);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, nv12_pipeline_layout_,
+                                0, 1, &set, 0, nullptr);
+        vkCmdDispatch(cmd, gx, gy, 1);
+
+        transition_image(cmd, dst_y.image(),
+                         VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+                         VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT);
+        transition_image(cmd, dst_uv.image(),
+                         VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+                         VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT);
+    });
+
+    vkFreeDescriptorSets(dev, desc_pool_, 1, &set);
+    if (!ok && out_error) {
+        *out_error = "rgba_to_nv12 compute dispatch failed";
+    }
+    return ok;
+}
+
 bool ComputePipeline::transition_for_sample(const RenderTarget& target) const {
     if (!vk_ || !target.is_valid()) {
         return false;
@@ -590,6 +735,265 @@ bool ComputePipeline::transition_for_sample(const RenderTarget& target) const {
                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                          VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
     });
+}
+
+bool ComputePipeline::run_preview_pass(const GpuFrame& src, const RenderTarget& transformed,
+                                       const RenderTarget& base, const RenderTarget& composited,
+                                       const TransformColorParams& tc_in, const CompositeParams& cp,
+                                       std::string* out_error) {
+    if (!is_valid() || !src.is_valid() || !transformed.is_valid() ||
+        !base.is_valid() || !composited.is_valid()) {
+        if (out_error) *out_error = "Invalid preview pass arguments";
+        return false;
+    }
+
+    VkDevice dev = vk_->device();
+    const bool is_nv12 = (src.format() == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM);
+
+    auto make_view = [&](VkImage img, VkFormat fmt, VkImageAspectFlags aspect) -> VkImageView {
+        VkImageViewCreateInfo ivci{};
+        ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        ivci.image = img;
+        ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        ivci.format = fmt;
+        ivci.subresourceRange = {aspect, 0, 1, 0, 1};
+        VkImageView v = VK_NULL_HANDLE;
+        vkCreateImageView(dev, &ivci, nullptr, &v);
+        return v;
+    };
+
+    VkImageView view0 = is_nv12
+                            ? make_view(src.image(), VK_FORMAT_R8_UNORM, VK_IMAGE_ASPECT_PLANE_0_BIT)
+                            : make_view(src.image(), src.format(), VK_IMAGE_ASPECT_COLOR_BIT);
+    VkImageView view1 = is_nv12
+                            ? make_view(src.image(), VK_FORMAT_R8G8_UNORM, VK_IMAGE_ASPECT_PLANE_1_BIT)
+                            : view0;
+    if (view0 == VK_NULL_HANDLE || view1 == VK_NULL_HANDLE) {
+        if (view0 != VK_NULL_HANDLE) vkDestroyImageView(dev, view0, nullptr);
+        if (is_nv12 && view1 != VK_NULL_HANDLE) vkDestroyImageView(dev, view1, nullptr);
+        if (out_error) *out_error = "Failed to create source views for preview pass";
+        return false;
+    }
+
+    std::array<VkDescriptorSetLayout, 2> layouts = {tc_set_layout_, comp_set_layout_};
+    std::array<VkDescriptorSet, 2> sets = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+    VkDescriptorSetAllocateInfo dsai{};
+    dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    dsai.descriptorPool = desc_pool_;
+    dsai.descriptorSetCount = 2;
+    dsai.pSetLayouts = layouts.data();
+    vkAllocateDescriptorSets(dev, &dsai, sets.data());
+
+    VkDescriptorImageInfo tc0{linear_sampler_, view0, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkDescriptorImageInfo tc1{linear_sampler_, view1, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkDescriptorImageInfo tc2{VK_NULL_HANDLE, transformed.view(), VK_IMAGE_LAYOUT_GENERAL};
+
+    VkDescriptorImageInfo c0{VK_NULL_HANDLE, base.view(), VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo c1{VK_NULL_HANDLE, transformed.view(), VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo c2{VK_NULL_HANDLE, composited.view(), VK_IMAGE_LAYOUT_GENERAL};
+
+    std::array<VkWriteDescriptorSet, 6> writes{};
+    writes[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, sets[0], 0, 0, 1,
+                 VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &tc0, nullptr, nullptr};
+    writes[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, sets[0], 1, 0, 1,
+                 VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &tc1, nullptr, nullptr};
+    writes[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, sets[0], 2, 0, 1,
+                 VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &tc2, nullptr, nullptr};
+    writes[3] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, sets[1], 0, 0, 1,
+                 VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &c0, nullptr, nullptr};
+    writes[4] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, sets[1], 1, 0, 1,
+                 VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &c1, nullptr, nullptr};
+    writes[5] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, sets[1], 2, 0, 1,
+                 VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &c2, nullptr, nullptr};
+    vkUpdateDescriptorSets(dev, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
+
+    TransformColorParams tc = tc_in;
+    tc.is_nv12 = is_nv12 ? 1u : 0u;
+    const uint32_t gx = (composited.width() + 15) / 16;
+    const uint32_t gy = (composited.height() + 15) / 16;
+
+    const bool ok = vk_->execute_immediate([&](VkCommandBuffer cmd) {
+        // 1. transform_color
+        transition_image(cmd, src.image(),
+                         VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                         0, VK_ACCESS_SHADER_READ_BIT,
+                         VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        transition_image(cmd, transformed.image(),
+                         VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                         0, VK_ACCESS_SHADER_WRITE_BIT,
+                         VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, tc_pipeline_);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, tc_pipeline_layout_,
+                                0, 1, &sets[0], 0, nullptr);
+        vkCmdPushConstants(cmd, tc_pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT,
+                           0, sizeof(tc), &tc);
+        vkCmdDispatch(cmd, gx, gy, 1);
+
+        // 2. composite
+        transition_image(cmd, base.image(),
+                         VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                         VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                         VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        transition_image(cmd, transformed.image(),
+                         VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+                         VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        transition_image(cmd, composited.image(),
+                         VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                         0, VK_ACCESS_SHADER_WRITE_BIT,
+                         VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, comp_pipeline_);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, comp_pipeline_layout_,
+                                0, 1, &sets[1], 0, nullptr);
+        vkCmdPushConstants(cmd, comp_pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT,
+                           0, sizeof(cp), &cp);
+        vkCmdDispatch(cmd, gx, gy, 1);
+
+        // 3. transition for ImGui::Image()
+        transition_image(cmd, composited.image(),
+                         VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                         VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+    });
+
+    vkFreeDescriptorSets(dev, desc_pool_, 2, sets.data());
+    vkDestroyImageView(dev, view0, nullptr);
+    if (is_nv12) vkDestroyImageView(dev, view1, nullptr);
+    if (!ok && out_error) *out_error = "preview pass failed";
+    return ok;
+}
+
+bool ComputePipeline::record_preview_pass(VkCommandBuffer cmd, uint32_t frame_slot,
+                                          const GpuFrame& src, const RenderTarget& transformed,
+                                          const RenderTarget& base, const RenderTarget& composited,
+                                          const TransformColorParams& tc_in, const CompositeParams& cp) {
+    if (!is_valid() || cmd == VK_NULL_HANDLE || !src.is_valid() || !transformed.is_valid() ||
+        !base.is_valid() || !composited.is_valid()) {
+        return false;
+    }
+
+    VkDevice dev = vk_->device();
+    const uint32_t slot = frame_slot & 1u;
+
+    // Destroy views retired the previous time this frame slot was submitted
+    // (guaranteed GPU-complete because render_frame waited on in_flight_fences_[slot]).
+    for (VkImageView v : retired_views_[slot]) {
+        if (v != VK_NULL_HANDLE) vkDestroyImageView(dev, v, nullptr);
+    }
+    retired_views_[slot].clear();
+
+    // Lazily allocate persistent descriptor sets once per frame slot.
+    if (preview_sets_[slot][0] == VK_NULL_HANDLE) {
+        std::array<VkDescriptorSetLayout, 2> layouts = {tc_set_layout_, comp_set_layout_};
+        VkDescriptorSetAllocateInfo dsai{};
+        dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        dsai.descriptorPool = desc_pool_;
+        dsai.descriptorSetCount = 2;
+        dsai.pSetLayouts = layouts.data();
+        if (vkAllocateDescriptorSets(dev, &dsai, preview_sets_[slot]) != VK_SUCCESS) {
+            return false;
+        }
+    }
+
+    const bool is_nv12 = (src.format() == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM);
+    auto make_view = [&](VkImage img, VkFormat fmt, VkImageAspectFlags aspect) -> VkImageView {
+        VkImageViewCreateInfo ivci{};
+        ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        ivci.image = img;
+        ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        ivci.format = fmt;
+        ivci.subresourceRange = {aspect, 0, 1, 0, 1};
+        VkImageView v = VK_NULL_HANDLE;
+        vkCreateImageView(dev, &ivci, nullptr, &v);
+        return v;
+    };
+
+    VkImageView view0 = is_nv12
+                            ? make_view(src.image(), VK_FORMAT_R8_UNORM, VK_IMAGE_ASPECT_PLANE_0_BIT)
+                            : make_view(src.image(), src.format(), VK_IMAGE_ASPECT_COLOR_BIT);
+    VkImageView view1 = is_nv12
+                            ? make_view(src.image(), VK_FORMAT_R8G8_UNORM, VK_IMAGE_ASPECT_PLANE_1_BIT)
+                            : view0;
+    if (view0 == VK_NULL_HANDLE || view1 == VK_NULL_HANDLE) {
+        if (view0 != VK_NULL_HANDLE) vkDestroyImageView(dev, view0, nullptr);
+        if (is_nv12 && view1 != VK_NULL_HANDLE) vkDestroyImageView(dev, view1, nullptr);
+        return false;
+    }
+    retired_views_[slot].push_back(view0);
+    if (is_nv12) retired_views_[slot].push_back(view1);
+
+    VkDescriptorImageInfo tc0{linear_sampler_, view0, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkDescriptorImageInfo tc1{linear_sampler_, view1, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkDescriptorImageInfo tc2{VK_NULL_HANDLE, transformed.view(), VK_IMAGE_LAYOUT_GENERAL};
+
+    VkDescriptorImageInfo c0{VK_NULL_HANDLE, base.view(), VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo c1{VK_NULL_HANDLE, transformed.view(), VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo c2{VK_NULL_HANDLE, composited.view(), VK_IMAGE_LAYOUT_GENERAL};
+
+    std::array<VkWriteDescriptorSet, 6> writes{};
+    writes[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, preview_sets_[slot][0], 0, 0, 1,
+                 VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &tc0, nullptr, nullptr};
+    writes[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, preview_sets_[slot][0], 1, 0, 1,
+                 VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &tc1, nullptr, nullptr};
+    writes[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, preview_sets_[slot][0], 2, 0, 1,
+                 VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &tc2, nullptr, nullptr};
+    writes[3] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, preview_sets_[slot][1], 0, 0, 1,
+                 VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &c0, nullptr, nullptr};
+    writes[4] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, preview_sets_[slot][1], 1, 0, 1,
+                 VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &c1, nullptr, nullptr};
+    writes[5] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, preview_sets_[slot][1], 2, 0, 1,
+                 VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &c2, nullptr, nullptr};
+    vkUpdateDescriptorSets(dev, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
+
+    TransformColorParams tc = tc_in;
+    tc.is_nv12 = is_nv12 ? 1u : 0u;
+    const uint32_t gx = (composited.width() + 15) / 16;
+    const uint32_t gy = (composited.height() + 15) / 16;
+
+    // 1. transform_color
+    transition_image(cmd, src.image(),
+                     VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                     0, VK_ACCESS_SHADER_READ_BIT,
+                     VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    transition_image(cmd, transformed.image(),
+                     VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                     0, VK_ACCESS_SHADER_WRITE_BIT,
+                     VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, tc_pipeline_);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, tc_pipeline_layout_,
+                            0, 1, &preview_sets_[slot][0], 0, nullptr);
+    vkCmdPushConstants(cmd, tc_pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT,
+                       0, sizeof(tc), &tc);
+    vkCmdDispatch(cmd, gx, gy, 1);
+
+    // 2. composite
+    transition_image(cmd, base.image(),
+                     VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                     VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                     VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    transition_image(cmd, transformed.image(),
+                     VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+                     VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    transition_image(cmd, composited.image(),
+                     VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                     0, VK_ACCESS_SHADER_WRITE_BIT,
+                     VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, comp_pipeline_);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, comp_pipeline_layout_,
+                            0, 1, &preview_sets_[slot][1], 0, nullptr);
+    vkCmdPushConstants(cmd, comp_pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT,
+                       0, sizeof(cp), &cp);
+    vkCmdDispatch(cmd, gx, gy, 1);
+
+    // 3. transition directly for ImGui::Image() in the upcoming render pass!
+    transition_image(cmd, composited.image(),
+                     VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                     VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                     VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+    return true;
 }
 
 } // namespace splice::gfx

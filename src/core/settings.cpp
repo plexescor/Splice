@@ -26,6 +26,8 @@ bool load_settings(AppSettings& out, const std::string& path) {
                 out.export_codec_idx = std::clamp(std::stoi(val), 0, 1);
             } else if (key == "export_prefer_vaapi") {
                 out.export_prefer_vaapi = (val != "0" && val != "false");
+            } else if (key == "decode_on_main_thread") {
+                out.decode_on_main_thread = (val != "0" && val != "false");
             } else if (key == "export_rc_mode") {
                 out.export_rc_mode = static_cast<RateControlMode>(std::clamp(std::stoi(val), 0, 2));
             } else if (key == "export_target_bitrate_kbps") {
@@ -56,6 +58,22 @@ bool load_settings(AppSettings& out, const std::string& path) {
                 out.win_maximized = (val != "0" && val != "false");
             } else if (key == "win_fullscreen") {
                 out.win_fullscreen = (val != "0" && val != "false");
+            } else if (key == "show_media_bin") {
+                out.show_media_bin = (val != "0" && val != "false");
+            } else if (key == "show_effects") {
+                out.show_effects = (val != "0" && val != "false");
+            } else if (key == "show_audio_panel") {
+                out.show_audio_panel = (val != "0" && val != "false");
+            } else if (key == "show_properties") {
+                out.show_properties = (val != "0" && val != "false");
+            } else if (key == "show_graph_editor") {
+                out.show_graph_editor = (val != "0" && val != "false");
+            } else if (key == "show_shortcuts") {
+                out.show_shortcuts = (val != "0" && val != "false");
+            } else if (key == "show_settings") {
+                out.show_settings = (val != "0" && val != "false");
+            } else if (key == "show_sysinfo") {
+                out.show_sysinfo = (val != "0" && val != "false");
             } else if (key == "export_dir") {
                 out.export_dir = val;
             } else if (key == "project_dir") {
@@ -77,6 +95,7 @@ bool save_settings(const AppSettings& s, const std::string& path) {
     out << "mix_all_audio_tracks=" << (s.mix_all_audio_tracks ? 1 : 0) << '\n';
     out << "export_codec_idx=" << s.export_codec_idx << '\n';
     out << "export_prefer_vaapi=" << (s.export_prefer_vaapi ? 1 : 0) << '\n';
+    out << "decode_on_main_thread=" << (s.decode_on_main_thread ? 1 : 0) << '\n';
     out << "export_rc_mode=" << static_cast<int>(s.export_rc_mode) << '\n';
     out << "export_target_bitrate_kbps=" << s.export_target_bitrate_kbps << '\n';
     out << "export_max_bitrate_kbps=" << s.export_max_bitrate_kbps << '\n';
@@ -92,6 +111,14 @@ bool save_settings(const AppSettings& s, const std::string& path) {
     out << "win_h=" << s.win_h << '\n';
     out << "win_maximized=" << (s.win_maximized ? 1 : 0) << '\n';
     out << "win_fullscreen=" << (s.win_fullscreen ? 1 : 0) << '\n';
+    out << "show_media_bin=" << (s.show_media_bin ? 1 : 0) << '\n';
+    out << "show_effects=" << (s.show_effects ? 1 : 0) << '\n';
+    out << "show_audio_panel=" << (s.show_audio_panel ? 1 : 0) << '\n';
+    out << "show_properties=" << (s.show_properties ? 1 : 0) << '\n';
+    out << "show_graph_editor=" << (s.show_graph_editor ? 1 : 0) << '\n';
+    out << "show_shortcuts=" << (s.show_shortcuts ? 1 : 0) << '\n';
+    out << "show_settings=" << (s.show_settings ? 1 : 0) << '\n';
+    out << "show_sysinfo=" << (s.show_sysinfo ? 1 : 0) << '\n';
     out << "export_dir=" << s.export_dir << '\n';
     out << "project_dir=" << s.project_dir << '\n';
     return true;

@@ -71,6 +71,10 @@ public:
 
     bool open(const ExportConfig& cfg);
     bool encode_rgba_frame(const uint8_t* rgba_data, int rgba_stride, int64_t frame_index);
+    // Direct GPU NV12 -> VAAPI encode path (zero CPU RGBA readback, zero sws_scale).
+    bool encode_nv12_frame(const uint8_t* y_data, int y_stride,
+                           const uint8_t* uv_data, int uv_stride,
+                           int64_t frame_index);
     bool write_silent_audio_up_to(double duration_sec);
     // Decodes, mixes (when mix_all == true), and encodes real timeline audio clips into AAC.
     bool encode_timeline_audio(const std::vector<ExportAudioSegment>& segments,

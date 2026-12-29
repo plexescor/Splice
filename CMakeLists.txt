@@ -118,6 +118,7 @@ file(MAKE_DIRECTORY ${SPLICE_SHADER_OUT_DIR})
 set(SPLICE_SHADER_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/shaders/transform_color.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/shaders/composite.comp
+    ${CMAKE_CURRENT_SOURCE_DIR}/shaders/rgba_to_nv12.comp
 )
 
 set(SPLICE_SHADER_SPVS)
@@ -159,6 +160,7 @@ add_executable(splice
     src/main.cpp
     src/media/hwaccel.cpp
     src/media/decoder.cpp
+    src/media/async_decoder.cpp
     src/media/encoder.cpp
     src/media/audio_player.cpp
     src/gfx/vma_impl.cpp
@@ -167,12 +169,15 @@ add_executable(splice
     src/gfx/gpu_frame_cache.cpp
     src/gfx/compute_pipeline.cpp
     src/gfx/thumbnail_cache.cpp
+    src/gfx/font_registry.cpp
     src/ui/theme.cpp
     src/ui/imgui_layer.cpp
     src/ui/svg_icons.cpp
     src/ui/precision_widgets.cpp
     src/ui/timeline_panel.cpp
     src/ui/properties_panel.cpp
+    src/ui/effects_panel.cpp
+    src/ui/audio_panel.cpp
     src/ui/graph_editor.cpp
     src/ui/keybindings.cpp
     src/ui/sysinfo_panel.cpp
@@ -182,6 +187,7 @@ add_dependencies(splice splice_shaders)
 target_compile_definitions(splice PRIVATE
     SPLICE_SHADER_DIR="${SPLICE_SHADER_OUT_DIR}"
     SPLICE_ICON_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets/icons"
+    SPLICE_FONT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts"
 )
 
 # Embed all SVGs directly into the binary as a generated header

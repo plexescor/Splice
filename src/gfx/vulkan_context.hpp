@@ -50,9 +50,14 @@ public:
     // Renders a single clear-color frame to the swapchain.
     bool draw_clear_frame(float r, float g, float b, float a = 1.0f);
 
-    // Renders a frame to the swapchain, invoking `record_in_pass` inside the main VkRenderPass.
+    // Renders a frame to the swapchain, optionally invoking `record_pre_pass`
+    // directly into the same command buffer BEFORE the render pass (zero CPU fence stall!),
+    // and `record_in_pass` inside the main VkRenderPass.
     bool render_frame(float r, float g, float b, float a,
-                      const std::function<void(VkCommandBuffer)>& record_in_pass);
+                      const std::function<void(VkCommandBuffer)>& record_in_pass,
+                      const std::function<void(VkCommandBuffer)>& record_pre_pass = {});
+
+    [[nodiscard]] uint32_t current_frame_index() const noexcept { return current_frame_; }
 
     // Dumps vkGetPhysicalDeviceMemoryProperties (all heaps & types), memory budget
     // extension status, and relevant image/interop extension availability.

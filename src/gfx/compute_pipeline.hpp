@@ -54,11 +54,15 @@ public:
     RenderTarget(RenderTarget&& other) noexcept;
     RenderTarget& operator=(RenderTarget&& other) noexcept;
 
-    bool create(VulkanContext& vk, uint32_t width, uint32_t height, std::string* out_error = nullptr);
+    bool create(VulkanContext& vk, uint32_t width, uint32_t height,
+                std::string* out_error = nullptr,
+                VkFormat format = VK_FORMAT_R8G8B8A8_UNORM);
     void destroy();
 
     // Direct CPU readback from mapped linear memory (zero staging buffer!).
     bool readback_rgba(std::vector<uint8_t>& out_rgba, std::string* out_error = nullptr) const;
+    // Direct mapped pointer + row stride for zero-copy plane reads (e.g. NV12 Y/UV).
+    bool mapped_plane(const uint8_t*& out_ptr, int& out_row_pitch) const;
     // Direct CPU clear of mapped linear memory (e.g. clearing composite base).
     void clear_cpu(uint8_t r, uint8_t g, uint8_t b, uint8_t a);
 
@@ -107,16 +111,40 @@ public:
                        const RenderTarget& dst, const CompositeParams& params,
                        std::string* out_error = nullptr);
 
+    // GPU-side RGBA8 -> NV12 (BT.709 limited-range) conversion directly into
+    // unified-memory Y (R8) and UV (RG8) RenderTargets.
+    bool run_rgba_to_nv12(const RenderTarget& src_rgba,
+                          const RenderTarget& dst_y,
+                          const RenderTarget& dst_uv,
+                          std::string* out_error = nullptr);
+
     // Transitions a RenderTarget from GENERAL to SHADER_READ_ONLY_OPTIMAL for ImGui::Image().
     bool transition_for_sample(const RenderTarget& target) const;
 
+    // Fused single-submit preview pass: transform_color -> composite -> transition_for_sample
+    // in ONE command buffer & ONE fence wait (3x less CPU<->GPU stall overhead at 60 fps).
+    bool run_preview_pass(const GpuFrame& src, const RenderTarget& transformed,
+                          const RenderTarget& base, const RenderTarget& composited,
+                          const TransformColorParams& tc, const CompositeParams& cp,
+                          std::string* out_error = nullptr);
+
+    // Zero-stall pipelined preview pass: records transform_color -> composite ->
+    // transition_for_sample directly into the swapchain frame's command buffer.
+    // `frame_slot` (0 or 1) retires temporary source views until that slot's fence completes.
+    bool record_preview_pass(VkCommandBuffer cmd, uint32_t frame_slot,
+                             const GpuFrame& src, const RenderTarget& transformed,
+                             const RenderTarget& base, const RenderTarget& composited,
+                             const TransformColorParams& tc, const CompositeParams& cp);
+
     [[nodiscard]] bool is_valid() const noexcept { return tc_pipeline_ != VK_NULL_HANDLE; }
+    [[nodiscard]] bool has_nv12_pipeline() const noexcept { return nv12_pipeline_ != VK_NULL_HANDLE; }
 
 private:
     bool create_shader_module(const std::string& path, VkShaderModule& out_module,
                               std::string* out_error) const;
     bool create_transform_color_pipeline(const std::string& spv_path, std::string* out_error);
     bool create_composite_pipeline(const std::string& spv_path, std::string* out_error);
+    bool create_nv12_pipeline(const std::string& spv_path, std::string* out_error);
 
     VulkanContext* vk_ = nullptr;
     VkSampler linear_sampler_ = VK_NULL_HANDLE;
@@ -129,6 +157,15 @@ private:
     VkDescriptorSetLayout comp_set_layout_ = VK_NULL_HANDLE;
     VkPipelineLayout comp_pipeline_layout_ = VK_NULL_HANDLE;
     VkPipeline comp_pipeline_ = VK_NULL_HANDLE;
+
+    VkDescriptorSetLayout nv12_set_layout_ = VK_NULL_HANDLE;
+    VkPipelineLayout nv12_pipeline_layout_ = VK_NULL_HANDLE;
+    VkPipeline nv12_pipeline_ = VK_NULL_HANDLE;
+
+    // Persistent per-frame-in-flight resources for zero-stall record_preview_pass()
+    VkDescriptorSet preview_sets_[2][2] = {{VK_NULL_HANDLE, VK_NULL_HANDLE},
+                                           {VK_NULL_HANDLE, VK_NULL_HANDLE}};
+    std::vector<VkImageView> retired_views_[2];
 };
 
 } // namespace splice::gfx

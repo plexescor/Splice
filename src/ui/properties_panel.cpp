@@ -123,7 +123,14 @@ void sync_keyframe_if_animated(core::Project& project,
                                double local_time,
                                float new_val) {
     auto* kt = clip.effects.param_by_name(param_name);
-    if (!kt || kt->empty()) return;
+    if (!kt) return;
+    if (kt->empty()) {
+        // Always persist non-keyframed slider edits into the clip itself so
+        // Titles, Lower Thirds, Solid Colors, stacked Video tracks, Preview,
+        // and Export ALL respect every Transform/Color/Opacity property!
+        kt->set_default(new_val);
+        return;
+    }
     core::Keyframe<float> kf{};
     kf.time = local_time;
     kf.value = new_val;
@@ -160,15 +167,18 @@ bool keyable_slider(const char* label,
     if (sres.changed) {
         sync_keyframe_if_animated(project, commands, clip, param_name, local_time, *value);
         if (linked_param_name) {
-            auto* primary = clip.effects.param_by_name(param_name);
-            if (primary && !primary->empty()) {
-                core::Keyframe<float> kf{};
-                kf.time = local_time;
-                kf.value = *value;
-                kf.interp = core::InterpMode::CubicBezier;
-                commands.execute(
-                    std::make_unique<core::SetKeyframeCommand>(clip.id, linked_param_name, kf),
-                    project);
+            if (auto* linked_kt = clip.effects.param_by_name(linked_param_name)) {
+                if (linked_kt->empty()) {
+                    linked_kt->set_default(*value);
+                } else {
+                    core::Keyframe<float> kf{};
+                    kf.time = local_time;
+                    kf.value = *value;
+                    kf.interp = core::InterpMode::CubicBezier;
+                    commands.execute(
+                        std::make_unique<core::SetKeyframeCommand>(clip.id, linked_param_name, kf),
+                        project);
+                }
             }
         }
     }
@@ -195,7 +205,8 @@ PropertiesPanelResult draw_properties_panel(core::Project& project,
                                             float& rotation_deg,
                                             gfx::CompositeParams& cp,
                                             const SvgIconSet* icons,
-                                            bool* p_open) {
+                                            bool* p_open,
+                                            const gfx::FontRegistry* fonts) {
     PropertiesPanelResult res{};
     if (p_open && !*p_open) {
         return res;
@@ -223,6 +234,24 @@ PropertiesPanelResult draw_properties_panel(core::Project& project,
     const double clip_dur = std::max(0.001, clip.duration());
     const double local_time = std::clamp(tl_state.playhead - clip.timeline_start, 0.0, clip_dur);
 
+    // Keep Inspector sliders in sync with the selected clip's actual saved properties
+    // whenever you switch between clips (Video / Title / Lower Third / Solid Color).
+    static core::ClipId last_inspected_clip = 0;
+    if (last_inspected_clip != clip.id) {
+        last_inspected_clip = clip.id;
+        const auto ev = clip.effects.evaluate(local_time);
+        tc.pos_x = ev.pos_x;
+        tc.pos_y = ev.pos_y;
+        tc.scale_x = ev.scale_x;
+        tc.scale_y = ev.scale_y;
+        rotation_deg = ev.rotation_deg;
+        tc.brightness = ev.brightness;
+        tc.contrast = ev.contrast;
+        tc.saturation = ev.saturation;
+        cp.opacity = ev.opacity;
+        cp.blend_mode = static_cast<uint32_t>(track.blend_mode);
+    }
+
     static bool link_zoom = true; // default: linked so scaling doesn't stretch!
 
     // Header badge + clip metadata
@@ -237,6 +266,53 @@ PropertiesPanelResult draw_properties_panel(core::Project& project,
                         clip.timeline_start, clip.duration(), clip.in_point, clip.out_point);
 
     if (is_video) {
+        if (clip.kind != core::ClipKind::Media) {
+            ImGui::SeparatorText(clip.kind == core::ClipKind::SolidColor ? "Solid Color" : "Text / Title");
+            if (clip.kind != core::ClipKind::SolidColor) {
+                char text_buf[256]{};
+                std::snprintf(text_buf, sizeof(text_buf), "%s", clip.text_props.text.c_str());
+                if (ImGui::InputText("Text", text_buf, sizeof(text_buf))) {
+                    clip.text_props.text = text_buf;
+                    res.params_changed = true;
+                }
+                if (clip.kind == core::ClipKind::LowerThird) {
+                    char sub_buf[256]{};
+                    std::snprintf(sub_buf, sizeof(sub_buf), "%s", clip.text_props.subtitle.c_str());
+                    if (ImGui::InputText("Subtitle", sub_buf, sizeof(sub_buf))) {
+                        clip.text_props.subtitle = sub_buf;
+                        res.params_changed = true;
+                    }
+                }
+                if (fonts && !fonts->fonts().empty()) {
+                    const auto& flist = fonts->fonts();
+                    if (ImGui::BeginCombo("Font", clip.text_props.font_name.c_str())) {
+                        for (const auto& f : flist) {
+                            const bool sel = (f.display_name == clip.text_props.font_name);
+                            if (ImGui::Selectable(f.display_name.c_str(), sel)) {
+                                clip.text_props.font_name = f.display_name;
+                                res.params_changed = true;
+                            }
+                            if (sel) ImGui::SetItemDefaultFocus();
+                        }
+                        ImGui::EndCombo();
+                    }
+                }
+                const auto fsr = precision_slider_float("Font Size", &clip.text_props.font_size,
+                                                        16.0f, 240.0f, "%.0f px");
+                res.params_changed |= fsr.changed;
+                res.params_changed |= ImGui::ColorEdit4("Text Color", clip.text_props.color);
+                res.params_changed |= ImGui::Checkbox("Background Box", &clip.text_props.bg_enabled);
+                if (clip.text_props.bg_enabled) {
+                    res.params_changed |= ImGui::ColorEdit4("Box Color", clip.text_props.bg_color);
+                }
+                if (clip.kind == core::ClipKind::LowerThird) {
+                    res.params_changed |= ImGui::ColorEdit4("Accent Bar", clip.text_props.accent_color);
+                }
+            } else {
+                res.params_changed |= ImGui::ColorEdit4("Color", clip.text_props.bg_color);
+            }
+        }
+
         ImGui::SeparatorText("Transform");
 
         // Linked Zoom (X & Y locked by default) with SVG link/unlink icon
@@ -279,11 +355,20 @@ PropertiesPanelResult draw_properties_panel(core::Project& project,
                                              project, commands, clip, tl_state, local_time, icons);
 
         if (ImGui::SmallButton("Reset Transform")) {
+            auto before = project.tracks;
             tc.pos_x = 0.0f;
             tc.pos_y = 0.0f;
             tc.scale_x = 1.0f;
             tc.scale_y = 1.0f;
             rotation_deg = 0.0f;
+            clip.effects.pos_x.set_default(0.0f);
+            clip.effects.pos_y.set_default(0.0f);
+            clip.effects.scale_x.set_default(1.0f);
+            clip.effects.scale_y.set_default(1.0f);
+            clip.effects.rotation_deg.set_default(0.0f);
+            commands.execute(
+                std::make_unique<core::ProjectSnapshotCommand>("Reset Transform", before, project.tracks),
+                project);
             res.params_changed = true;
         }
 
@@ -295,9 +380,16 @@ PropertiesPanelResult draw_properties_panel(core::Project& project,
         res.params_changed |= keyable_slider("Saturation", "saturation", &tc.saturation, 0.0f, 2.5f, "%.2f",
                                              project, commands, clip, tl_state, local_time, icons);
         if (ImGui::SmallButton("Reset Color")) {
+            auto before = project.tracks;
             tc.brightness = 0.0f;
             tc.contrast = 1.0f;
             tc.saturation = 1.0f;
+            clip.effects.brightness.set_default(0.0f);
+            clip.effects.contrast.set_default(1.0f);
+            clip.effects.saturation.set_default(1.0f);
+            commands.execute(
+                std::make_unique<core::ProjectSnapshotCommand>("Reset Color", before, project.tracks),
+                project);
             res.params_changed = true;
         }
 
@@ -305,10 +397,51 @@ PropertiesPanelResult draw_properties_panel(core::Project& project,
         res.params_changed |= keyable_slider("Opacity", "opacity", &cp.opacity, 0.0f, 1.0f, "%.2f",
                                              project, commands, clip, tl_state, local_time, icons);
         const char* modes[] = {"Normal", "Add", "Multiply", "Screen"};
-        int mode_idx = static_cast<int>(cp.blend_mode);
+        int mode_idx = static_cast<int>(track.blend_mode);
         if (ImGui::Combo("Blend Mode", &mode_idx, modes, 4)) {
+            auto before = project.tracks;
+            track.blend_mode = static_cast<core::BlendMode>(mode_idx);
             cp.blend_mode = static_cast<uint32_t>(mode_idx);
+            commands.execute(
+                std::make_unique<core::ProjectSnapshotCommand>("Blend Mode", before, project.tracks),
+                project);
             res.params_changed = true;
+        }
+
+        ImGui::SeparatorText("Transitions & Video FX");
+        const char* tr_names[] = {"None", "Cross Dissolve", "Dip to Black", "Dip to White"};
+        int ti_idx = static_cast<int>(clip.transition_in);
+        if (ImGui::Combo("Transition In", &ti_idx, tr_names, 4)) {
+            auto before = project.tracks;
+            clip.transition_in = static_cast<core::TransitionKind>(ti_idx);
+            commands.execute(std::make_unique<core::ProjectSnapshotCommand>("Transition In", before, project.tracks), project);
+            res.params_changed = true;
+        }
+        if (clip.transition_in != core::TransitionKind::None) {
+            float tid = static_cast<float>(clip.transition_in_dur);
+            if (precision_slider_float("In Duration", &tid, 0.05f, 5.0f, "%.2f s").changed) {
+                clip.transition_in_dur = tid;
+                res.params_changed = true;
+            }
+        }
+        int to_idx = static_cast<int>(clip.transition_out);
+        if (ImGui::Combo("Transition Out", &to_idx, tr_names, 4)) {
+            auto before = project.tracks;
+            clip.transition_out = static_cast<core::TransitionKind>(to_idx);
+            commands.execute(std::make_unique<core::ProjectSnapshotCommand>("Transition Out", before, project.tracks), project);
+            res.params_changed = true;
+        }
+        if (clip.transition_out != core::TransitionKind::None) {
+            float tod = static_cast<float>(clip.transition_out_dur);
+            if (precision_slider_float("Out Duration", &tod, 0.05f, 5.0f, "%.2f s").changed) {
+                clip.transition_out_dur = tod;
+                res.params_changed = true;
+            }
+        }
+        res.params_changed |= precision_slider_float("Blur", &clip.blur_strength, 0.0f, 1.0f, "%.2f").changed;
+        res.params_changed |= precision_slider_float("Vignette", &clip.vignette_strength, 0.0f, 1.0f, "%.2f").changed;
+        if (clip.vignette_strength > 0.0f) {
+            res.params_changed |= precision_slider_float("Vignette Radius", &clip.vignette_radius, 0.2f, 1.0f, "%.2f").changed;
         }
 
         ImGui::Dummy(ImVec2(0.0f, 6.0f));

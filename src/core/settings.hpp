@@ -14,6 +14,7 @@ struct AppSettings {
     bool mix_all_audio_tracks = true;
     int export_codec_idx = 0;          // 0 = H.264, 1 = H.265 / HEVC
     bool export_prefer_vaapi = true;
+    bool decode_on_main_thread = false; // default: false (dedicated background decode thread)
     RateControlMode export_rc_mode = RateControlMode::VBR;
     int export_target_bitrate_kbps = 8000;
     int export_max_bitrate_kbps = 12000;
@@ -29,6 +30,15 @@ struct AppSettings {
     int win_h = 860;
     bool win_maximized = false;
     bool win_fullscreen = false;
+    // Persisted visibility of optional / dockable panels
+    bool show_media_bin = false;
+    bool show_effects = false;
+    bool show_audio_panel = false;
+    bool show_properties = true;
+    bool show_graph_editor = false;
+    bool show_shortcuts = false;
+    bool show_settings = false;
+    bool show_sysinfo = false;
     std::string export_dir;
     std::string project_dir;
 };

@@ -89,6 +89,31 @@ struct ClipEffects {
     [[nodiscard]] const KeyframeTrack<float>* param_by_name(std::string_view name) const noexcept;
 };
 
+enum class ClipKind : uint8_t {
+    Media = 0,
+    Title = 1,
+    LowerThird = 2,
+    SolidColor = 3,
+};
+
+enum class TransitionKind : uint8_t {
+    None = 0,
+    CrossDissolve = 1,
+    DipToBlack = 2,
+    DipToWhite = 3,
+};
+
+struct TextClipProps {
+    std::string text = "Title";
+    std::string subtitle = "Subtitle";
+    std::string font_name = "Noto Sans Bold (Bundled)";
+    float font_size = 76.0f;
+    float color[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    float bg_color[4] = {0.06f, 0.08f, 0.12f, 0.80f};
+    float accent_color[4] = {0.243f, 0.761f, 0.824f, 1.0f};
+    bool bg_enabled = false;
+};
+
 struct Clip {
     ClipId id = 0;
     MediaId media_id = 0;
@@ -112,6 +137,23 @@ struct Clip {
     // DaVinci-style clip fades (seconds from start / before end).
     double fade_in = 0.0;
     double fade_out = 0.0;
+
+    // Clip kind (media vs generated title / lower third / solid color)
+    ClipKind kind = ClipKind::Media;
+    TextClipProps text_props;
+
+    // Clip transitions (in / out)
+    TransitionKind transition_in = TransitionKind::None;
+    double transition_in_dur = 0.5;
+    TransitionKind transition_out = TransitionKind::None;
+    double transition_out_dur = 0.5;
+
+    // Extra video effects applied per-clip
+    float blur_strength = 0.0f;      // 0..1
+    float vignette_strength = 0.0f;  // 0..1
+    float vignette_radius = 0.68f;   // 0.2..1.0
+
+    [[nodiscard]] bool is_generator() const noexcept { return kind != ClipKind::Media; }
 
     [[nodiscard]] double duration() const noexcept { return out_point - in_point; }
     [[nodiscard]] double timeline_end() const noexcept { return timeline_start + duration(); }
@@ -146,6 +188,7 @@ struct Track {
     BlendMode blend_mode = BlendMode::Normal;
     float opacity = 1.0f;
     float volume = 1.0f; // audio track gain multiplier (0.0..2.0)
+    bool solo = false;   // when any audio track is soloed, only soloed audio tracks play/export
     std::vector<Clip> clips;
 
     void sort_clips();

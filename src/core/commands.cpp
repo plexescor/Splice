@@ -543,12 +543,22 @@ bool RippleTrimCommand::execute(Project& project) {
 
     if (scope_ == RippleScope::CurrentTrack && target_clip_.has_value()) {
         const auto loc = project.find_clip(*target_clip_);
-        if (loc.clip && !loc.track->locked && matches_side(*loc.clip)) {
-            to_trim.push_back(loc.clip->id);
-            if (loc.clip->linked_clip.has_value()) {
-                const auto ploc = project.find_clip(*loc.clip->linked_clip);
-                if (ploc.clip && !ploc.track->locked && matches_side(*ploc.clip)) {
-                    to_trim.push_back(ploc.clip->id);
+        if (loc.track && !loc.track->locked) {
+            if (loc.clip && matches_side(*loc.clip)) {
+                to_trim.push_back(loc.clip->id);
+                if (loc.clip->linked_clip.has_value()) {
+                    const auto ploc = project.find_clip(*loc.clip->linked_clip);
+                    if (ploc.clip && !ploc.track->locked && matches_side(*ploc.clip)) {
+                        to_trim.push_back(ploc.clip->id);
+                    }
+                }
+            } else {
+                // Standard NLE behavior: if target_clip isn't under the playhead,
+                // trim the clip under/adjacent to the playhead on target_clip's track.
+                for (const auto& c : loc.track->clips) {
+                    if (matches_side(c)) {
+                        to_trim.push_back(c.id);
+                    }
                 }
             }
         }
