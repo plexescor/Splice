@@ -87,23 +87,37 @@ void draw_audio_waveform(ImDrawList* dl,
     dl->PopClipRect();
 }
 
-std::unordered_map<core::ClipId, double> snapshot_clip_starts(const core::Project& project) {
-    std::unordered_map<core::ClipId, double> map;
+struct ClipAnimSnap {
+    double timeline_start = 0.0;
+    double in_point = 0.0;
+};
+
+std::unordered_map<core::ClipId, ClipAnimSnap> snapshot_clip_starts(const core::Project& project) {
+    std::unordered_map<core::ClipId, ClipAnimSnap> map;
     for (const auto& t : project.tracks) {
         for (const auto& c : t.clips) {
-            map.emplace(c.id, c.timeline_start);
+            map.emplace(c.id, ClipAnimSnap{c.timeline_start, c.in_point});
         }
     }
     return map;
 }
 
 void record_clip_slide_animation(const core::Project& project,
-                                 const std::unordered_map<core::ClipId, double>& before,
+                                 const std::unordered_map<core::ClipId, ClipAnimSnap>& before,
                                  TimelineViewState& state) {
     for (const auto& t : project.tracks) {
         for (const auto& c : t.clips) {
             if (auto it = before.find(c.id); it != before.end()) {
-                const double delta = it->second - c.timeline_start;
+                double delta = it->second.timeline_start - c.timeline_start;
+                if (std::abs(delta) <= 1e-4) {
+                    // Left ripple trim (Q): timeline_start stays at the cut while
+                    // in_point advances by the trimmed head duration. Slide the
+                    // remaining clip left from the playhead into the cut point.
+                    const double head_trimmed = c.in_point - it->second.in_point;
+                    if (head_trimmed > 1e-4) {
+                        delta = head_trimmed;
+                    }
+                }
                 if (std::abs(delta) > 1e-4) {
                     ClipSlideAnim anim{};
                     anim.start_offset_sec = delta;
@@ -143,24 +157,42 @@ std::unordered_set<core::ClipId> collect_linked_group(const core::Project& proje
 
 bool action_split(core::Project& project, core::CommandStack& commands, TimelineViewState& state) {
     if (state.selected_clip.has_value()) {
-        const auto group = collect_linked_group(project, *state.selected_clip);
-        // Check if any clip in the selected clip's linked group spans the playhead.
-        std::vector<core::ClipId> to_split;
-        for (const auto& tr : project.tracks) {
-            if (tr.locked) continue;
-            for (const auto& c : tr.clips) {
-                if (group.count(c.id) > 0 &&
-                    state.playhead > c.timeline_start + 1e-4 &&
-                    state.playhead < c.timeline_end() - 1e-4) {
-                    to_split.push_back(c.id);
+        auto group = collect_linked_group(project, *state.selected_clip);
+        auto find_spanning_in_group = [&](const std::unordered_set<core::ClipId>& g) {
+            std::vector<core::ClipId> out;
+            for (const auto& tr : project.tracks) {
+                if (tr.locked) continue;
+                for (const auto& c : tr.clips) {
+                    if (g.count(c.id) > 0 &&
+                        state.playhead > c.timeline_start + 1e-4 &&
+                        state.playhead < c.timeline_end() - 1e-4) {
+                        out.push_back(c.id);
+                    }
+                }
+            }
+            return out;
+        };
+
+        std::vector<core::ClipId> to_split = find_spanning_in_group(group);
+        if (to_split.empty()) {
+            // Standard NLE behavior: if the selected clip doesn't span the playhead,
+            // target the clip under the playhead on the selected clip's track (and its
+            // own linked group), leaving unlinked tracks untouched.
+            if (const auto sel_loc = project.find_clip(*state.selected_clip);
+                sel_loc.track && !sel_loc.track->locked) {
+                for (const auto& c : sel_loc.track->clips) {
+                    if (state.playhead > c.timeline_start + 1e-4 &&
+                        state.playhead < c.timeline_end() - 1e-4) {
+                        group = collect_linked_group(project, c.id);
+                        to_split = find_spanning_in_group(group);
+                        break;
+                    }
                 }
             }
         }
         if (!to_split.empty()) {
             auto before = project.tracks;
-            std::optional<core::ClipId> first_new_v;
             std::vector<std::pair<core::ClipId, core::ClipId>> right_pairs;
-            core::ClipId left_primary = 0;
             core::ClipId right_primary = 0;
             for (const auto cid : to_split) {
                 auto loc = project.find_clip(cid);
@@ -173,9 +205,7 @@ bool action_split(core::Project& project, core::CommandStack& commands, Timeline
                 right.linked_clip.reset();
                 loc.clip->out_point = right.in_point;
                 if (loc.track->type == core::TrackType::Video) {
-                    left_primary = loc.clip->id;
                     right_primary = right.id;
-                    first_new_v = right.id;
                 } else {
                     right_pairs.emplace_back(loc.clip->id, right.id);
                 }
@@ -210,7 +240,7 @@ bool action_split(core::Project& project, core::CommandStack& commands, Timeline
 bool action_delete(core::Project& project, core::CommandStack& commands,
                    TimelineViewState& state, bool ripple) {
     const auto before_pos = ripple ? snapshot_clip_starts(project)
-                                   : std::unordered_map<core::ClipId, double>{};
+                                   : std::unordered_map<core::ClipId, ClipAnimSnap>{};
     if (state.selected_clip.has_value() && project.find_clip(*state.selected_clip).clip != nullptr) {
         const auto id = *state.selected_clip;
         bool ok = false;
@@ -413,6 +443,10 @@ void handle_timeline_shortcuts(core::Project& project,
                                  : core::RippleScope::AllSyncedTracks;
     } else if (keybinds.is_action_pressed("edit.toggle_link")) {
         action_toggle_link(project, commands, state);
+    } else if (keybinds.is_action_pressed("edit.toggle_snap")) {
+        state.snap_enabled = !state.snap_enabled;
+    } else if (keybinds.is_action_pressed("edit.toggle_audio_skim")) {
+        state.audio_skim_enabled = !state.audio_skim_enabled;
     } else if (keybinds.is_action_pressed("nav.step_back", true)) {
         state.playhead = std::max(0.0, state.playhead - frame_step * (shift ? 10.0 : 1.0));
         state.playhead_scrubbed = true;
@@ -487,9 +521,15 @@ void draw_timeline_panel(core::Project& project,
                                  : core::RippleScope::AllSyncedTracks;
     }
     ImGui::SameLine();
-    if (ImGui::SmallButton(state.snap_enabled ? "Snap: ON" : "Snap: OFF")) {
+    if (ImGui::SmallButton(state.snap_enabled ? "Snap (N): ON" : "Snap (N): OFF")) {
         state.snap_enabled = !state.snap_enabled;
     }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Toggle playhead & clip snapping (N)");
+    ImGui::SameLine();
+    if (ImGui::SmallButton(state.audio_skim_enabled ? "Skim (A): ON" : "Skim (A): OFF")) {
+        state.audio_skim_enabled = !state.audio_skim_enabled;
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Audio skimming while scrubbing the timeline (A)");
     ImGui::SameLine(0.0f, 10.0f);
     if (ImGui::SmallButton("+V")) {
         auto before = project.tracks;
@@ -841,6 +881,7 @@ void draw_timeline_panel(core::Project& project,
     }
 
     // Tracks and custom-drawn clips: Video pane (top, bottom-aligned) & Audio pane (bottom, top-aligned)
+    bool any_clip_clicked = false;
     auto draw_track_row = [&](size_t ti, float y, float pane_y0, float pane_y1) {
         auto& track = project.tracks[ti];
         const float y_max = y + kTrackHeight;
@@ -1130,6 +1171,7 @@ void draw_timeline_panel(core::Project& project,
                 !dragging_divider && !dragging_fade && ImGui::IsMouseClicked(ImGuiMouseButton_Left) &&
                 mouse.x >= cmin.x && mouse.x <= cmax.x &&
                 mouse.y >= cmin.y && mouse.y <= cmax.y) {
+                any_clip_clicked = true;
                 if (ImGui::GetIO().KeyShift && state.selected_clip.has_value() &&
                     *state.selected_clip != clip.id) {
                     state.second_selected_clip = clip.id;
@@ -1163,6 +1205,17 @@ void draw_timeline_panel(core::Project& project,
     for (size_t ti : audio_indices) {
         draw_track_row(ti, ay, audio_y0, audio_y1);
         ay += kTrackHeight + kTrackGap;
+    }
+
+    // Clicking empty space in the timeline lane area deselects the current clip.
+    const bool mouse_in_lanes =
+        mouse.x >= timeline_x0 && mouse.x <= timeline_x0 + timeline_w &&
+        mouse.y >= body_y0 && mouse.y <= audio_y1;
+    if (canvas_hovered && mouse_in_lanes && !any_clip_clicked && !over_divider &&
+        !scrubbing && !dragging_clip && !dragging_volume && !dragging_divider &&
+        !dragging_fade && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+        state.selected_clip.reset();
+        state.second_selected_clip.reset();
     }
 
     // Draw resizable Video / Audio divider bar

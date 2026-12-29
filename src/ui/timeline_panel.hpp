@@ -30,6 +30,7 @@ struct TimelineViewState {
     bool playing = false;
     bool playhead_scrubbed = false;
     bool snap_enabled = true;
+    bool audio_skim_enabled = false;
     // Pure visual horizontal offset animation for ripple delete / Q / E / undo / redo.
     std::unordered_map<core::ClipId, ClipSlideAnim> clip_visual_offsets;
 };

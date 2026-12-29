@@ -58,6 +58,8 @@ void KeybindingManager::reset_defaults() {
         {"edit.toggle_insert_mode", "Toggle Insert / Overwrite mode", "Editing", {ImGuiKey_I}},
         {"edit.toggle_ripple_scope", "Toggle Ripple scope (All / Track)", "Editing", {ImGuiKey_R}},
         {"edit.toggle_link", "Attach / Detach A/V link", "Editing", {ImGuiKey_L}},
+        {"edit.toggle_snap", "Toggle timeline snapping", "Editing", {ImGuiKey_N}},
+        {"edit.toggle_audio_skim", "Toggle audio skimming during scrub", "Editing", {ImGuiKey_A}},
         {"edit.undo", "Undo", "History", {ImGuiKey_Z, true, false, false}},
         {"edit.redo", "Redo", "History", {ImGuiKey_Z, true, true, false}},
         {"edit.redo_alt", "Redo (alternate)", "History", {ImGuiKey_Y, true, false, false}},

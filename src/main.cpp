@@ -1314,13 +1314,12 @@ int run_splice_app(const std::string& media_path, int max_frames) {
         }
 
         // Synchronize multi-track SDL3 Audio mixer with ALL unmuted audio tracks.
-        // Skip audio re-seeking while actively dragging the playhead to eliminate scrub lag
-        // (matching DaVinci Resolve disabling Audio Scrubbing); resync once on drop!
+        // Skip audio re-seeking while actively dragging the playhead unless Audio Skimming
+        // is enabled (A), in which case play a short snippet whenever the playhead moves.
+        static double last_skim_playhead = -1.0;
+        static double skim_hold_until = 0.0;
         const bool scrub_released_audio = was_scrubbing && !tl_state.playhead_scrubbed;
-        if (!tl_state.playhead_scrubbed) {
-            const bool force_audio_seek =
-                (tl_state.playing && !was_playing) || scrub_released_audio;
-
+        if (!tl_state.playhead_scrubbed || tl_state.audio_skim_enabled) {
             bool any_solo = false;
             for (const auto& t : project.tracks) {
                 if (t.type == splice::core::TrackType::Audio && t.solo) {
@@ -1348,13 +1347,29 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                 }
             }
             audio_player.set_volume(master_volume);
-            audio_player.update_feeds(feeds, force_audio_seek);
-            if (tl_state.playing && !feeds.empty()) {
-                if (!audio_player.is_playing()) audio_player.play();
-            } else if (audio_player.is_playing()) {
-                audio_player.pause();
+            if (tl_state.playhead_scrubbed && tl_state.audio_skim_enabled) {
+                const double now_skim = ImGui::GetTime();
+                if (!feeds.empty() && std::abs(tl_state.playhead - last_skim_playhead) > 0.004) {
+                    last_skim_playhead = tl_state.playhead;
+                    skim_hold_until = now_skim + 0.075;
+                    audio_player.update_feeds(feeds, true);
+                    if (!audio_player.is_playing()) audio_player.play();
+                } else if (feeds.empty() || now_skim >= skim_hold_until) {
+                    if (audio_player.is_playing()) audio_player.pause();
+                }
+            } else {
+                last_skim_playhead = -1.0;
+                const bool force_audio_seek =
+                    (tl_state.playing && !was_playing) || scrub_released_audio;
+                audio_player.update_feeds(feeds, force_audio_seek);
+                if (tl_state.playing && !feeds.empty()) {
+                    if (!audio_player.is_playing()) audio_player.play();
+                } else if (audio_player.is_playing()) {
+                    audio_player.pause();
+                }
             }
         } else if (audio_player.is_playing()) {
+            last_skim_playhead = -1.0;
             audio_player.pause();
         }
         was_playing = tl_state.playing;
