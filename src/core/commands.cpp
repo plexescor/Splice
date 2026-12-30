@@ -1,6 +1,8 @@
 #include "core/commands.hpp"
 
 #include <algorithm>
+#include <unordered_set>
+#include <vector>
 
 namespace splice::core {
 
@@ -147,18 +149,40 @@ bool DeleteClipCommand::execute(Project& project) {
     }
 
     snapshot_tracks_ = project.tracks;
-    const std::optional<ClipId> partner = loc.clip->linked_clip;
 
-    loc.track->clips.erase(loc.track->clips.begin() + static_cast<ptrdiff_t>(loc.clip_index));
+    std::unordered_set<ClipId> linked_group;
+    linked_group.insert(clip_id_);
+    std::vector<ClipId> frontier = {clip_id_};
+    while (!frontier.empty()) {
+        const ClipId cur = frontier.back();
+        frontier.pop_back();
+        for (const auto& tr : project.tracks) {
+            for (const auto& c : tr.clips) {
+                if (c.id == cur && c.linked_clip.has_value() &&
+                    linked_group.insert(*c.linked_clip).second) {
+                    frontier.push_back(*c.linked_clip);
+                } else if (c.linked_clip.has_value() && *c.linked_clip == cur &&
+                           linked_group.insert(c.id).second) {
+                    frontier.push_back(c.id);
+                }
+            }
+        }
+    }
 
-    if (partner.has_value()) {
-        const auto ploc = project.find_clip(*partner);
-        if (ploc.clip) {
-            if (include_linked_ && !ploc.track->locked) {
-                ploc.track->clips.erase(
-                    ploc.track->clips.begin() + static_cast<ptrdiff_t>(ploc.clip_index));
-            } else if (ploc.clip->linked_clip == clip_id_) {
-                ploc.clip->linked_clip.reset();
+    if (include_linked_) {
+        for (auto& tr : project.tracks) {
+            if (tr.locked) continue;
+            std::erase_if(tr.clips, [&](const Clip& c) {
+                return linked_group.count(c.id) > 0;
+            });
+        }
+    } else {
+        loc.track->clips.erase(loc.track->clips.begin() + static_cast<ptrdiff_t>(loc.clip_index));
+        for (auto& tr : project.tracks) {
+            for (auto& c : tr.clips) {
+                if (c.linked_clip == clip_id_) {
+                    c.linked_clip.reset();
+                }
             }
         }
     }
@@ -190,18 +214,40 @@ bool RippleDeleteCommand::execute(Project& project) {
     const TrackId primary_track_id = loc.track->id;
     const double gap_start = loc.clip->timeline_start;
     const double gap_len = loc.clip->duration();
-    const std::optional<ClipId> partner = loc.clip->linked_clip;
 
-    loc.track->clips.erase(loc.track->clips.begin() + static_cast<ptrdiff_t>(loc.clip_index));
+    std::unordered_set<ClipId> linked_group;
+    linked_group.insert(clip_id_);
+    std::vector<ClipId> frontier = {clip_id_};
+    while (!frontier.empty()) {
+        const ClipId cur = frontier.back();
+        frontier.pop_back();
+        for (const auto& tr : project.tracks) {
+            for (const auto& c : tr.clips) {
+                if (c.id == cur && c.linked_clip.has_value() &&
+                    linked_group.insert(*c.linked_clip).second) {
+                    frontier.push_back(*c.linked_clip);
+                } else if (c.linked_clip.has_value() && *c.linked_clip == cur &&
+                           linked_group.insert(c.id).second) {
+                    frontier.push_back(c.id);
+                }
+            }
+        }
+    }
 
-    if (partner.has_value()) {
-        const auto ploc = project.find_clip(*partner);
-        if (ploc.clip) {
-            if (include_linked_ && !ploc.track->locked) {
-                ploc.track->clips.erase(
-                    ploc.track->clips.begin() + static_cast<ptrdiff_t>(ploc.clip_index));
-            } else if (ploc.clip->linked_clip == clip_id_) {
-                ploc.clip->linked_clip.reset();
+    if (include_linked_) {
+        for (auto& tr : project.tracks) {
+            if (tr.locked) continue;
+            std::erase_if(tr.clips, [&](const Clip& c) {
+                return linked_group.count(c.id) > 0;
+            });
+        }
+    } else {
+        loc.track->clips.erase(loc.track->clips.begin() + static_cast<ptrdiff_t>(loc.clip_index));
+        for (auto& tr : project.tracks) {
+            for (auto& c : tr.clips) {
+                if (c.linked_clip == clip_id_) {
+                    c.linked_clip.reset();
+                }
             }
         }
     }

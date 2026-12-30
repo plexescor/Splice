@@ -39,6 +39,7 @@ struct TimelineViewState {
     bool playhead_scrubbed = false;
     bool snap_enabled = true;
     bool audio_skim_enabled = false;
+    bool show_overlap_indicator = true; // Highlight overlapping clips & linked overlaps in red
     // Pure visual horizontal offset animation for ripple delete / Q / E / undo / redo.
     std::unordered_map<core::ClipId, ClipSlideAnim> clip_visual_offsets;
 };

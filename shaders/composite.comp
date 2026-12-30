@@ -7,9 +7,9 @@ layout(binding = 1, rgba8) uniform readonly image2D uLayer;
 layout(binding = 2, rgba8) uniform writeonly image2D uOut;
 
 layout(push_constant) uniform CompositeParams {
-    float opacity;    // 0.0..1.0
-    uint blend_mode;  // 0 = Normal, 1 = Add, 2 = Multiply, 3 = Screen
-    uint pad0;
+    float opacity;         // 0.0..1.0
+    uint blend_mode;       // 0 = Normal, 1 = Add, 2 = Multiply, 3 = Screen
+    uint is_first_layer;   // 1 = ignore uBase and treat background as opaque black
     uint pad1;
 } pc;
 
@@ -31,7 +31,7 @@ void main() {
         return;
     }
 
-    vec4 base = imageLoad(uBase, gid);
+    vec4 base = (pc.is_first_layer != 0u) ? vec4(0.0, 0.0, 0.0, 1.0) : imageLoad(uBase, gid);
     vec4 layer = imageLoad(uLayer, gid);
 
     float src_a = clamp(layer.a * pc.opacity, 0.0, 1.0);

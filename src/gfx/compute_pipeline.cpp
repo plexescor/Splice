@@ -668,6 +668,9 @@ bool ComputePipeline::run_layer_stack(const std::vector<LayerPass>& layers,
         const GpuFrame* src = nullptr;
         const RenderTarget* cur_base = nullptr;
         const RenderTarget* cur_dst = nullptr;
+        VkImageView src_v0 = VK_NULL_HANDLE;
+        VkImageView src_v1 = VK_NULL_HANDLE;
+        bool is_nv12 = false;
         VkDescriptorSet tc_set = VK_NULL_HANDLE;
         VkDescriptorSet comp_set = VK_NULL_HANDLE;
         TransformColorParams tc{};
@@ -676,21 +679,12 @@ bool ComputePipeline::run_layer_stack(const std::vector<LayerPass>& layers,
 
     std::vector<PreparedPass> passes;
     passes.reserve(layers.size());
-    const size_t n = layers.size();
-    bool any_drawn = false;
-
-    for (size_t li = 0; li < n; ++li) {
-        const auto& l = layers[li];
+    for (const auto& l : layers) {
         if (!l.src) {
-            if (!any_drawn) continue;
-            const RenderTarget& cur_base = ((li % 2 == 1) ? ping : composited);
-            const RenderTarget& cur_dst = (li == n - 1) ? composited : ((li % 2 == 0) ? ping : composited);
-
+            if (passes.empty()) continue;
             PreparedPass pp{};
             pp.is_adjust = true;
             pp.adjust_direct = (l.cp.blend_mode == 0u && l.cp.opacity >= 0.999f);
-            pp.cur_base = &cur_base;
-            pp.cur_dst = &cur_dst;
             pp.tc = l.tc;
             pp.tc.is_nv12 = 0u;
             pp.tc.pos_x = 0.0f;
@@ -699,7 +693,60 @@ bool ComputePipeline::run_layer_stack(const std::vector<LayerPass>& layers,
             pp.tc.scale_y = 1.0f;
             pp.tc.rotation_rad = 0.0f;
             pp.cp = l.cp;
+            pp.cp.is_first_layer = 0u;
+            passes.push_back(pp);
+        } else {
+            if (!l.src->is_valid()) continue;
+            const bool is_nv12 = (l.src->format() == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM);
+            VkImageView v0 = is_nv12
+                                 ? make_view(l.src->image(), VK_FORMAT_R8_UNORM, VK_IMAGE_ASPECT_PLANE_0_BIT)
+                                 : make_view(l.src->image(), l.src->format(), VK_IMAGE_ASPECT_COLOR_BIT);
+            VkImageView v1 = is_nv12
+                                 ? make_view(l.src->image(), VK_FORMAT_R8G8_UNORM, VK_IMAGE_ASPECT_PLANE_1_BIT)
+                                 : v0;
+            if (v0 == VK_NULL_HANDLE || v1 == VK_NULL_HANDLE) {
+                if (v0 != VK_NULL_HANDLE) vkDestroyImageView(dev, v0, nullptr);
+                if (is_nv12 && v1 != VK_NULL_HANDLE) vkDestroyImageView(dev, v1, nullptr);
+                continue;
+            }
+            temp_views.push_back(v0);
+            if (is_nv12) temp_views.push_back(v1);
 
+            PreparedPass pp{};
+            pp.is_adjust = false;
+            pp.src = l.src;
+            pp.src_v0 = v0;
+            pp.src_v1 = v1;
+            pp.is_nv12 = is_nv12;
+            pp.tc = l.tc;
+            pp.tc.is_nv12 = is_nv12 ? 1u : 0u;
+            pp.cp = l.cp;
+            passes.push_back(pp);
+        }
+    }
+
+    if (passes.empty()) {
+        for (VkDescriptorSet s : temp_sets) vkFreeDescriptorSets(dev, desc_pool_, 1, &s);
+        for (VkImageView v : temp_views) vkDestroyImageView(dev, v, nullptr);
+        return false;
+    }
+
+    // Assign ping-pong targets based on the ACTUAL executed pass indices so skipped
+    // layers can NEVER leave `composited` containing stale garbage from an earlier frame.
+    const size_t pcount = passes.size();
+    const RenderTarget* prev_dst = &base;
+    for (size_t pi = 0; pi < pcount; ++pi) {
+        auto& pp = passes[pi];
+        const RenderTarget& cur_base = *prev_dst;
+        const RenderTarget& cur_dst =
+            (pi == pcount - 1)
+                ? composited
+                : ((&cur_base == &ping) ? composited : ping);
+        pp.cur_base = &cur_base;
+        pp.cur_dst = &cur_dst;
+        pp.cp.is_first_layer = (pi == 0 && !pp.is_adjust) ? 1u : 0u;
+
+        if (pp.is_adjust) {
             pp.tc_set = alloc_set(tc_set_layout_);
             if (pp.tc_set == VK_NULL_HANDLE) break;
             VkDescriptorImageInfo di0{linear_sampler_, cur_base.view(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
@@ -729,43 +776,13 @@ bool ComputePipeline::run_layer_stack(const std::vector<LayerPass>& layers,
                          VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &cd, nullptr, nullptr};
                 vkUpdateDescriptorSets(dev, static_cast<uint32_t>(cw.size()), cw.data(), 0, nullptr);
             }
-            passes.push_back(pp);
-            any_drawn = true;
         } else {
-            if (!l.src->is_valid()) continue;
-            const bool is_nv12 = (l.src->format() == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM);
-            VkImageView v0 = is_nv12
-                                 ? make_view(l.src->image(), VK_FORMAT_R8_UNORM, VK_IMAGE_ASPECT_PLANE_0_BIT)
-                                 : make_view(l.src->image(), l.src->format(), VK_IMAGE_ASPECT_COLOR_BIT);
-            VkImageView v1 = is_nv12
-                                 ? make_view(l.src->image(), VK_FORMAT_R8G8_UNORM, VK_IMAGE_ASPECT_PLANE_1_BIT)
-                                 : v0;
-            if (v0 == VK_NULL_HANDLE || v1 == VK_NULL_HANDLE) {
-                if (v0 != VK_NULL_HANDLE) vkDestroyImageView(dev, v0, nullptr);
-                if (is_nv12 && v1 != VK_NULL_HANDLE) vkDestroyImageView(dev, v1, nullptr);
-                continue;
-            }
-            temp_views.push_back(v0);
-            if (is_nv12) temp_views.push_back(v1);
-
-            const RenderTarget& cur_base = !any_drawn ? base : ((li % 2 == 1) ? ping : composited);
-            const RenderTarget& cur_dst = (li == n - 1) ? composited : ((li % 2 == 0) ? ping : composited);
-
-            PreparedPass pp{};
-            pp.is_adjust = false;
-            pp.src = l.src;
-            pp.cur_base = &cur_base;
-            pp.cur_dst = &cur_dst;
-            pp.tc = l.tc;
-            pp.tc.is_nv12 = is_nv12 ? 1u : 0u;
-            pp.cp = l.cp;
-
             pp.tc_set = alloc_set(tc_set_layout_);
             pp.comp_set = alloc_set(comp_set_layout_);
             if (pp.tc_set == VK_NULL_HANDLE || pp.comp_set == VK_NULL_HANDLE) break;
 
-            VkDescriptorImageInfo di0{linear_sampler_, v0, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-            VkDescriptorImageInfo di1{linear_sampler_, v1, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            VkDescriptorImageInfo di0{linear_sampler_, pp.src_v0, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            VkDescriptorImageInfo di1{linear_sampler_, pp.src_v1, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             VkDescriptorImageInfo di2{VK_NULL_HANDLE, transformed.view(), VK_IMAGE_LAYOUT_GENERAL};
             std::array<VkWriteDescriptorSet, 3> w{};
             w[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, pp.tc_set, 0, 0, 1,
@@ -787,16 +804,8 @@ bool ComputePipeline::run_layer_stack(const std::vector<LayerPass>& layers,
             cw[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, pp.comp_set, 2, 0, 1,
                      VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &cd, nullptr, nullptr};
             vkUpdateDescriptorSets(dev, static_cast<uint32_t>(cw.size()), cw.data(), 0, nullptr);
-
-            passes.push_back(pp);
-            any_drawn = true;
         }
-    }
-
-    if (passes.empty()) {
-        for (VkDescriptorSet s : temp_sets) vkFreeDescriptorSets(dev, desc_pool_, 1, &s);
-        for (VkImageView v : temp_views) vkDestroyImageView(dev, v, nullptr);
-        return false;
+        prev_dst = &cur_dst;
     }
 
     // Record ALL layers into ONE single command buffer & ONE fence wait!
@@ -1219,8 +1228,10 @@ bool ComputePipeline::run_preview_pass(const GpuFrame& src, const RenderTarget& 
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, comp_pipeline_);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, comp_pipeline_layout_,
                                 0, 1, &sets[1], 0, nullptr);
+        CompositeParams cp_first = cp;
+        cp_first.is_first_layer = 1u;
         vkCmdPushConstants(cmd, comp_pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT,
-                           0, sizeof(cp), &cp);
+                           0, sizeof(cp_first), &cp_first);
         vkCmdDispatch(cmd, gx, gy, 1);
 
         // 3. transition for ImGui::Image()
@@ -1357,8 +1368,10 @@ bool ComputePipeline::record_preview_pass(VkCommandBuffer cmd, uint32_t frame_sl
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, comp_pipeline_);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, comp_pipeline_layout_,
                             0, 1, &preview_sets_[slot][1], 0, nullptr);
+    CompositeParams cp_first = cp;
+    cp_first.is_first_layer = 1u;
     vkCmdPushConstants(cmd, comp_pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT,
-                       0, sizeof(cp), &cp);
+                       0, sizeof(cp_first), &cp_first);
     vkCmdDispatch(cmd, gx, gy, 1);
 
     // 3. transition directly for ImGui::Image() in the upcoming render pass!

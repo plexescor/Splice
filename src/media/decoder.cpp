@@ -27,6 +27,11 @@ MediaDecoder::~MediaDecoder() {
 }
 
 void MediaDecoder::close() {
+    if (prefetched_frame_) {
+        av_frame_free(&prefetched_frame_);
+    }
+    has_prefetched_frame_ = false;
+    prefetched_info_ = {};
     if (scratch_hw_frame_) {
         av_frame_free(&scratch_hw_frame_);
     }
@@ -261,6 +266,31 @@ bool MediaDecoder::decode_next_video_frame(AVFrame* out_frame,
         return false;
     }
 
+    if (has_prefetched_frame_ && prefetched_frame_) {
+        av_frame_unref(out_frame);
+        const bool is_hw = (prefetched_frame_->format == AV_PIX_FMT_VAAPI);
+        if (transfer_to_cpu && is_hw) {
+            const int tx = av_hwframe_transfer_data(out_frame, prefetched_frame_, 0);
+            if (tx < 0) {
+                last_error_ = "av_hwframe_transfer_data failed: " + av_error_string(tx);
+                av_frame_unref(prefetched_frame_);
+                has_prefetched_frame_ = false;
+                return false;
+            }
+            av_frame_copy_props(out_frame, prefetched_frame_);
+            av_frame_unref(prefetched_frame_);
+            if (out_info) {
+                *out_info = prefetched_info_;
+                out_info->pix_fmt = static_cast<AVPixelFormat>(out_frame->format);
+            }
+        } else {
+            av_frame_move_ref(out_frame, prefetched_frame_);
+            if (out_info) *out_info = prefetched_info_;
+        }
+        has_prefetched_frame_ = false;
+        return true;
+    }
+
     const AVRational tb = video_time_base();
 
     while (true) {
@@ -385,6 +415,10 @@ bool MediaDecoder::seek_seconds(double target_sec, bool exact, DecodedFrameInfo*
     if (audio_ctx_) {
         avcodec_flush_buffers(audio_ctx_);
     }
+    if (prefetched_frame_) {
+        av_frame_unref(prefetched_frame_);
+    }
+    has_prefetched_frame_ = false;
     eof_ = false;
     video_drain_started_ = false;
 
@@ -392,24 +426,31 @@ bool MediaDecoder::seek_seconds(double target_sec, bool exact, DecodedFrameInfo*
         return true;
     }
 
-    AVFrame* frame = av_frame_alloc();
-    if (!frame) {
+    if (!prefetched_frame_) {
+        prefetched_frame_ = av_frame_alloc();
+    }
+    if (!prefetched_frame_) {
         return false;
     }
 
     DecodedFrameInfo info{};
     bool found = false;
-    while (decode_next_video_frame(frame, &info, false)) {
-        av_frame_unref(frame);
+    while (decode_next_video_frame(prefetched_frame_, &info, false)) {
         found = true;
         if (!exact || info.pts_seconds + 1e-4 >= target_sec) {
             break;
         }
+        av_frame_unref(prefetched_frame_);
     }
 
-    av_frame_free(&frame);
-    if (found && landed_info) {
-        *landed_info = info;
+    if (found) {
+        // Stash the landed frame so the very next decode_next_video_frame() returns it
+        // instead of discarding it (critical for exact seeks and 1-frame still images!).
+        prefetched_info_ = info;
+        has_prefetched_frame_ = true;
+        if (landed_info) *landed_info = info;
+    } else {
+        av_frame_unref(prefetched_frame_);
     }
     return found;
 }

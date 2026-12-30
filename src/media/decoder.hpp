@@ -88,6 +88,9 @@ private:
     const AVCodec* video_codec_ = nullptr;
     AVPacket* packet_ = nullptr;
     AVFrame* scratch_hw_frame_ = nullptr;
+    AVFrame* prefetched_frame_ = nullptr;
+    DecodedFrameInfo prefetched_info_{};
+    bool has_prefetched_frame_ = false;
 
     int video_stream_idx_ = -1;
     int audio_stream_idx_ = -1;

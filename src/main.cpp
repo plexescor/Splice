@@ -502,6 +502,36 @@ int run_splice_app(const std::string& media_path, int max_frames) {
     std::unordered_map<splice::core::TrackId, splice::core::ClipId> layer_last_clip_id;
     std::unordered_map<splice::core::TrackId, std::string> layer_last_path;
     std::unordered_map<splice::core::TrackId, splice::gfx::GpuFrame> layer_gpu_cache;
+    std::unordered_map<std::string, splice::gfx::GpuFrame> still_gpu_cache;
+    std::unordered_map<splice::core::TrackId, uint64_t> layer_last_seek_ns;
+    std::unordered_map<splice::core::TrackId, double> layer_last_seek_target;
+    auto get_or_load_still_gpu = [&](const std::string& path) -> const splice::gfx::GpuFrame* {
+        if (path.empty()) return nullptr;
+        if (auto it = still_gpu_cache.find(path); it != still_gpu_cache.end() && it->second.is_valid()) {
+            return &it->second;
+        }
+        splice::media::MediaDecoder sdec;
+        if (!sdec.open(path, false)) {
+            return nullptr;
+        }
+        AVFrame* sf = av_frame_alloc();
+        splice::media::DecodedFrameInfo info{};
+        const bool decoded = sf && sdec.decode_next_video_frame(sf, &info, true);
+        sdec.close();
+        if (!decoded) {
+            if (sf) av_frame_free(&sf);
+            return nullptr;
+        }
+        splice::gfx::GpuFrame gf;
+        VkResult vr = VK_SUCCESS;
+        const bool uploaded = gf.upload_cpu_frame_linear_mapped(vk, sf, 0.0, &vr, &err);
+        av_frame_free(&sf);
+        if (!uploaded) {
+            return nullptr;
+        }
+        auto [it, _] = still_gpu_cache.insert_or_assign(path, std::move(gf));
+        return &it->second;
+    };
     struct CachedGenFrame {
         std::string sig;
         splice::gfx::GpuFrame gpu;
@@ -627,9 +657,13 @@ int run_splice_app(const std::string& media_path, int max_frames) {
             return false;
         }
 
+        // Always keep canvas targets locked to project resolution so overlaying an
+        // image/video with a different aspect ratio never resizes the timeline canvas.
+        const uint32_t canvas_w = static_cast<uint32_t>(std::max(2, project.width) & ~1);
+        const uint32_t canvas_h = static_cast<uint32_t>(std::max(2, project.height) & ~1);
         const bool size_changed = !composited.is_valid() ||
-                                  composited.width() != next.width() ||
-                                  composited.height() != next.height();
+                                  composited.width() != canvas_w ||
+                                  composited.height() != canvas_h;
         if (size_changed) {
             vk.wait_idle();
             if (preview_tex != ImTextureID_Invalid) {
@@ -641,19 +675,19 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                     imgui.unregister_texture(preview_tex_ring[s]);
                     preview_tex_ring[s] = ImTextureID_Invalid;
                 }
-                transformed_ring[s].create(vk, next.width(), next.height(), &err);
-                composited_ring[s].create(vk, next.width(), next.height(), &err);
+                transformed_ring[s].create(vk, canvas_w, canvas_h, &err);
+                composited_ring[s].create(vk, canvas_w, canvas_h, &err);
                 preview_tex_ring[s] = imgui.register_texture(
                     composited_ring[s].view(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
             }
-            transformed.create(vk, next.width(), next.height(), &err);
-            base.create(vk, next.width(), next.height(), &err);
-            comp_ping.create(vk, next.width(), next.height(), &err);
-            composited.create(vk, next.width(), next.height(), &err);
+            transformed.create(vk, canvas_w, canvas_h, &err);
+            base.create(vk, canvas_w, canvas_h, &err);
+            comp_ping.create(vk, canvas_w, canvas_h, &err);
+            composited.create(vk, canvas_w, canvas_h, &err);
             base.clear_cpu(0, 0, 0, 255);
-            if (next.width() >= 2 && next.height() >= 2) {
-                export_nv12_y.create(vk, next.width(), next.height(), nullptr, VK_FORMAT_R8_UNORM);
-                export_nv12_uv.create(vk, next.width() / 2, next.height() / 2, nullptr, VK_FORMAT_R8G8_UNORM);
+            if (canvas_w >= 2 && canvas_h >= 2) {
+                export_nv12_y.create(vk, canvas_w, canvas_h, nullptr, VK_FORMAT_R8_UNORM);
+                export_nv12_uv.create(vk, canvas_w / 2, canvas_h / 2, nullptr, VK_FORMAT_R8G8_UNORM);
             }
             preview_tex = imgui.register_texture(
                 composited.view(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -1079,7 +1113,19 @@ int run_splice_app(const std::string& media_path, int max_frames) {
             return;
         }
         tc.rotation_rad = rotation_deg * (3.14159265f / 180.0f);
-        compute.run_preview_pass(src_frame, transformed, base, composited, tc, cp, &err);
+        splice::gfx::TransformColorParams ptc = tc;
+        if (src_frame.width() > 0 && src_frame.height() > 0) {
+            const float src_a = static_cast<float>(src_frame.width()) / static_cast<float>(src_frame.height());
+            const float dst_a = static_cast<float>(composited.width()) / static_cast<float>(composited.height());
+            if (src_a > dst_a) {
+                ptc.src_fit_x = 1.0f;
+                ptc.src_fit_y = dst_a / src_a;
+            } else {
+                ptc.src_fit_x = src_a / dst_a;
+                ptc.src_fit_y = 1.0f;
+            }
+        }
+        compute.run_preview_pass(src_frame, transformed, base, composited, ptc, cp, &err);
         dirty = false;
     };
 
@@ -1122,6 +1168,9 @@ int run_splice_app(const std::string& media_path, int max_frames) {
 
     // Composites ALL active video layers bottom-to-top with each clip's keyframes,
     // fade multiplier, and track blend mode + opacity into `composited`.
+    bool multi_await_scrub_frame = false;
+    uint64_t multi_last_seek_ns = 0;
+    double multi_last_seek_target = -1.0;
     auto compose_video_stack = [&](double t, bool force_seek, bool exact_seek,
                                    bool use_async_base = false,
                                    bool finish_for_sample = false) -> bool {
@@ -1222,34 +1271,67 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                 const auto* media = project.find_media(layer.clip->media_id);
                 if (!media) continue;
 
-                const double src_t = splice::core::is_still_image_path(media->path)
-                                         ? 0.0
-                                         : layer.clip->source_time_at(local_t);
+                const bool is_still = splice::core::is_still_image_path(media->path);
+                const double src_t = is_still ? 0.0 : layer.clip->source_time_at(local_t);
                 const splice::core::TrackId tid_key = layer.track->id;
                 auto& lgpu = layer_gpu_cache[tid_key];
                 bool decoded_new = false;
 
-                if (use_async_base && li == 0 && !settings.decode_on_main_thread) {
+                if (is_still) {
+                    if (const auto* sg = get_or_load_still_gpu(media->path)) {
+                        active_layer_gpu = sg;
+                        got_frame = true;
+                    }
+                } else if (use_async_base && li == 0 && !settings.decode_on_main_thread) {
                     // Reuse the background async_decoder for the base video layer so entering/leaving
-                    // Text or FX overlays never re-opens a decoder or blocks the UI thread on decode!
+                    // Text, Image, or FX overlays never re-opens a decoder or blocks the UI thread!
+                    const double frame_tol = 1.0 / std::max(1.0, project.fps);
                     const bool need_open = (!async_decoder.is_open() || async_decoder.path() != media->path);
                     const bool clip_changed = (layer_last_clip_id[tid_key] != layer.clip->id);
+                    const bool target_moved = (std::abs(src_t - multi_last_seek_target) >= frame_tol * 0.5);
+                    const uint64_t now_ns = SDL_GetTicksNS();
+                    const bool throttle_ok = (now_ns - multi_last_seek_ns) >= 65'000'000ULL;
+
                     if (need_open) {
                         async_decoder.open(media->path, true);
                         async_decoder.request_seek(src_t, true);
                         active_video_path = media->path;
                         layer_last_clip_id[tid_key] = layer.clip->id;
                         layer_last_path[tid_key] = media->path;
-                    } else if (force_seek || clip_changed) {
-                        async_decoder.request_seek(src_t, exact_seek);
+                        multi_last_seek_target = src_t;
+                        multi_last_seek_ns = now_ns;
+                        multi_await_scrub_frame = true;
+                    } else if (clip_changed) {
+                        const bool contiguous_split =
+                            (layer_last_pts[tid_key] >= 0.0 &&
+                             std::abs(src_t - layer_last_pts[tid_key]) <= 0.12 &&
+                             layer_last_path[tid_key] == media->path && !force_seek);
                         layer_last_clip_id[tid_key] = layer.clip->id;
                         layer_last_path[tid_key] = media->path;
+                        if (!contiguous_split) {
+                            async_decoder.request_seek(src_t, true);
+                            multi_last_seek_target = src_t;
+                            multi_last_seek_ns = now_ns;
+                            multi_await_scrub_frame = true;
+                        }
+                    } else if (force_seek && (exact_seek || (target_moved && throttle_ok))) {
+                        async_decoder.request_seek(src_t, exact_seek);
+                        multi_last_seek_target = src_t;
+                        multi_last_seek_ns = now_ns;
+                        multi_await_scrub_frame = true;
                     }
+
                     splice::media::DecodedFrameInfo info{};
-                    const double frame_tol = 1.0 / std::max(1.0, project.fps);
-                    const bool got_async = force_seek
-                                               ? async_decoder.try_pop_for_time(src_t, frame_tol, scratch_av, &info, true)
-                                               : async_decoder.try_pop_next(scratch_av, &info);
+                    const bool need_initial_frame = !lgpu.is_valid();
+                    bool got_async = false;
+                    if (multi_await_scrub_frame || need_initial_frame) {
+                        got_async = async_decoder.try_pop_for_time(src_t, frame_tol, scratch_av, &info, true);
+                        if (got_async) {
+                            multi_await_scrub_frame = false;
+                        }
+                    } else if (tl_state.playing && !force_seek) {
+                        got_async = async_decoder.try_pop_next(scratch_av, &info);
+                    }
                     if (got_async) {
                         if (scratch_av->format == AV_PIX_FMT_VAAPI) {
                             av_frame_unref(sw_transfer_av);
@@ -1264,6 +1346,7 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                         }
                         av_frame_unref(scratch_av);
                         layer_last_pts[tid_key] = info.pts_seconds;
+                        last_decoded_src_time = info.pts_seconds;
                     }
                 } else {
                     // Per-track decoder & persistent GPU frame buffer (avoids collisions when two
@@ -1275,15 +1358,23 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                         layer_last_pts[tid_key] = -1.0;
                         layer_last_clip_id[tid_key] = 0;
                         layer_last_path[tid_key] = media->path;
+                        layer_last_seek_ns[tid_key] = 0;
+                        layer_last_seek_target[tid_key] = -1.0;
                     }
                     const double prev_pts = layer_last_pts[tid_key];
                     const double frame_tol = 1.0 / std::max(1.0, project.fps);
                     const double delta = src_t - prev_pts;
                     const bool same_clip = (layer_last_clip_id[tid_key] == layer.clip->id);
-                    const bool hold_current = !force_seek && same_clip && lgpu.is_valid() &&
-                                              prev_pts >= 0.0 && std::abs(delta) <= frame_tol * 0.5;
+                    const uint64_t now_ns = SDL_GetTicksNS();
+                    const bool seek_moved = std::abs(src_t - layer_last_seek_target[tid_key]) >= frame_tol * 0.5;
+                    const bool seek_throttle_ok = (now_ns - layer_last_seek_ns[tid_key]) >= 65'000'000ULL;
+                    const bool skip_scrub_seek = force_seek && !exact_seek && lgpu.is_valid() &&
+                                                 same_clip && (!seek_moved || !seek_throttle_ok);
+                    const bool hold_current = skip_scrub_seek ||
+                                              (!force_seek && same_clip && lgpu.is_valid() &&
+                                               prev_pts >= 0.0 && std::abs(delta) <= frame_tol * 0.5);
                     if (hold_current) {
-                        // Slow-mo / freeze frame: reuse current decoded frame without advancing
+                        // Slow-mo / freeze frame / throttled scrub frame: reuse current decoded frame
                         decoded_new = false;
                     } else {
                         const bool seq_ok = !force_seek && same_clip && prev_pts >= 0.0 &&
@@ -1291,6 +1382,8 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                         if (!seq_ok) {
                             ldec.seek_seconds(src_t, exact_seek, nullptr);
                             layer_last_clip_id[tid_key] = layer.clip->id;
+                            layer_last_seek_ns[tid_key] = now_ns;
+                            layer_last_seek_target[tid_key] = src_t;
                         }
                         // Advance decoder until PTS reaches target src_t (handles fast-forward 2x/4x/etc.
                         // smoothly without playing 1x and hard-jumping every 0.35s!).
@@ -1299,7 +1392,7 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                         while (ldec.decode_next_video_frame(scratch_av, &info, false)) {
                             got_any = true;
                             layer_last_pts[tid_key] = info.pts_seconds;
-                            if (info.pts_seconds >= src_t - frame_tol * 0.5) {
+                            if (!exact_seek || info.pts_seconds >= src_t - frame_tol * 0.5) {
                                 break;
                             }
                             av_frame_unref(scratch_av);
@@ -1320,16 +1413,27 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                         }
                     }
                 }
-                got_frame = decoded_new || lgpu.is_valid();
-                if (got_frame && lgpu.is_valid()) {
-                    active_layer_gpu = &lgpu;
+                if (!is_still) {
+                    got_frame = decoded_new || lgpu.is_valid();
+                    if (got_frame && lgpu.is_valid()) {
+                        active_layer_gpu = &lgpu;
+                    } else if (li == 0 && src_frame.is_valid() && active_video_path == media->path) {
+                        // Seamless handoff from single-layer preview while the first multi-layer
+                        // frame is still in flight on the background decode thread.
+                        active_layer_gpu = &src_frame;
+                        got_frame = true;
+                    }
                 }
             }
             if (!got_frame || !active_layer_gpu) continue;
             const splice::gfx::GpuFrame& layer_gpu = *active_layer_gpu;
 
-            if (!composited.is_valid() || composited.width() != layer_gpu.width() ||
-                composited.height() != layer_gpu.height()) {
+            // Keep canvas targets at project resolution so overlaid images/videos with
+            // different aspect ratios never resize the canvas or video tracks below.
+            const uint32_t canvas_w = static_cast<uint32_t>(std::max(2, project.width) & ~1);
+            const uint32_t canvas_h = static_cast<uint32_t>(std::max(2, project.height) & ~1);
+            if (!composited.is_valid() || composited.width() != canvas_w ||
+                composited.height() != canvas_h) {
                 vk.wait_idle();
                 if (preview_tex != ImTextureID_Invalid) {
                     imgui.unregister_texture(preview_tex);
@@ -1340,19 +1444,19 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                         imgui.unregister_texture(preview_tex_ring[s]);
                         preview_tex_ring[s] = ImTextureID_Invalid;
                     }
-                    transformed_ring[s].create(vk, layer_gpu.width(), layer_gpu.height(), &err);
-                    composited_ring[s].create(vk, layer_gpu.width(), layer_gpu.height(), &err);
+                    transformed_ring[s].create(vk, canvas_w, canvas_h, &err);
+                    composited_ring[s].create(vk, canvas_w, canvas_h, &err);
                     preview_tex_ring[s] = imgui.register_texture(
                         composited_ring[s].view(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
                 }
-                transformed.create(vk, layer_gpu.width(), layer_gpu.height(), &err);
-                base.create(vk, layer_gpu.width(), layer_gpu.height(), &err);
-                comp_ping.create(vk, layer_gpu.width(), layer_gpu.height(), &err);
-                composited.create(vk, layer_gpu.width(), layer_gpu.height(), &err);
+                transformed.create(vk, canvas_w, canvas_h, &err);
+                base.create(vk, canvas_w, canvas_h, &err);
+                comp_ping.create(vk, canvas_w, canvas_h, &err);
+                composited.create(vk, canvas_w, canvas_h, &err);
                 base.clear_cpu(0, 0, 0, 255);
-                if (layer_gpu.width() >= 2 && layer_gpu.height() >= 2) {
-                    export_nv12_y.create(vk, layer_gpu.width(), layer_gpu.height(), nullptr, VK_FORMAT_R8_UNORM);
-                    export_nv12_uv.create(vk, layer_gpu.width() / 2, layer_gpu.height() / 2, nullptr, VK_FORMAT_R8G8_UNORM);
+                if (canvas_w >= 2 && canvas_h >= 2) {
+                    export_nv12_y.create(vk, canvas_w, canvas_h, nullptr, VK_FORMAT_R8_UNORM);
+                    export_nv12_uv.create(vk, canvas_w / 2, canvas_h / 2, nullptr, VK_FORMAT_R8G8_UNORM);
                 }
                 preview_tex = imgui.register_texture(
                     composited.view(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -1368,6 +1472,17 @@ int run_splice_app(const std::string& media_path, int max_frames) {
             ltc.brightness = ev.brightness;
             ltc.contrast = ev.contrast;
             ltc.saturation = ev.saturation;
+            if (layer_gpu.width() > 0 && layer_gpu.height() > 0 && canvas_w > 0 && canvas_h > 0) {
+                const float src_a = static_cast<float>(layer_gpu.width()) / static_cast<float>(layer_gpu.height());
+                const float dst_a = static_cast<float>(canvas_w) / static_cast<float>(canvas_h);
+                if (src_a > dst_a) {
+                    ltc.src_fit_x = 1.0f;
+                    ltc.src_fit_y = dst_a / src_a;
+                } else {
+                    ltc.src_fit_x = src_a / dst_a;
+                    ltc.src_fit_y = 1.0f;
+                }
+            }
 
             // Transition multiplier (CrossDissolve / DipToBlack / DipToWhite)
             float trans_mul = 1.0f;
@@ -1412,6 +1527,19 @@ int run_splice_app(const std::string& media_path, int max_frames) {
             ltc.crop_feather = layer.clip->effects.crop_feather.empty()
                                    ? layer.clip->crop_feather
                                    : ev.crop_feather;
+            ltc.chroma_enabled = layer.clip->chroma_enabled ? 1u : 0u;
+            ltc.chroma_r = layer.clip->chroma_color[0];
+            ltc.chroma_g = layer.clip->chroma_color[1];
+            ltc.chroma_b = layer.clip->chroma_color[2];
+            ltc.chroma_similarity = layer.clip->effects.chroma_similarity.empty()
+                                        ? layer.clip->chroma_similarity
+                                        : ev.chroma_similarity;
+            ltc.chroma_smoothness = layer.clip->effects.chroma_smoothness.empty()
+                                        ? layer.clip->chroma_smoothness
+                                        : ev.chroma_smoothness;
+            ltc.chroma_spill = layer.clip->effects.chroma_spill.empty()
+                                   ? layer.clip->chroma_spill
+                                   : ev.chroma_spill;
 
             splice::gfx::CompositeParams lcp{};
             lcp.opacity = ev.opacity * layer.clip->fade_multiplier(local_t) * trans_mul * layer.track->opacity;
@@ -1875,29 +2003,78 @@ int run_splice_app(const std::string& media_path, int max_frames) {
         const bool layers_changed = (cur_layer_sig != last_layer_sig);
         last_layer_sig = cur_layer_sig;
 
+        const bool cur_is_multi_layer =
+            cur_active_layers.size() > 1 ||
+            (cur_active_layers.size() == 1 && cur_active_layers[0].clip->is_generator());
+        bool rendered_multi_layer_this_frame = false;
+
         if (tl_state.playing || tl_state.playhead_scrubbed || scrub_released ||
             layers_changed || (dirty && !cur_active_layers.empty())) {
             const auto& active_layers = cur_active_layers;
-            if (active_layers.size() > 1 ||
-                (active_layers.size() == 1 && active_layers[0].clip->is_generator())) {
+            if (cur_is_multi_layer) {
                 // Multi-track video stacking & generator clips (Title / Lower Third / Solid Color / FX).
-                // Pass use_async_base=true during live preview so the base video layer stays on
-                // async_decoder without stalling the UI thread or reopening a decoder on overlay cuts!
+                // IMPORTANT: scrubbing auto-pauses (tl_state.playing == false), so exact_seek must be
+                // FALSE while actively dragging the playhead and TRUE only on scrub release or pause!
                 const bool need_base_seek = scrub_released || tl_state.playhead_scrubbed;
+                const bool want_exact = scrub_released || (!tl_state.playhead_scrubbed && !tl_state.playing);
                 if (compose_video_stack(tl_state.playhead,
                                         need_base_seek,
-                                        scrub_released || !tl_state.playing,
+                                        want_exact,
                                         true,
                                         true)) {
                     last_preview_slot = 2; // sentinel: display `composited` (already transitioned in run_layer_stack!)
+                    rendered_multi_layer_this_frame = true;
+                    dirty = multi_await_scrub_frame;
                 }
-                dirty = false;
             } else if (active_layers.size() == 1) {
+                multi_await_scrub_frame = false;
                 const auto* active = active_layers[0].clip;
                 if (const auto* vmedia = project.find_media(active->media_id)) {
-                    const double src_t = splice::core::is_still_image_path(vmedia->path)
-                                             ? 0.0
-                                             : active->source_time_at(tl_state.playhead - active->timeline_start);
+                    const bool is_still_single = splice::core::is_still_image_path(vmedia->path);
+                    if (is_still_single) {
+                        if (const auto* sg = get_or_load_still_gpu(vmedia->path)) {
+                            const uint32_t canvas_w = static_cast<uint32_t>(std::max(2, project.width) & ~1);
+                            const uint32_t canvas_h = static_cast<uint32_t>(std::max(2, project.height) & ~1);
+                            if (!composited.is_valid() || composited.width() != canvas_w ||
+                                composited.height() != canvas_h) {
+                                vk.wait_idle();
+                                if (preview_tex != ImTextureID_Invalid) {
+                                    imgui.unregister_texture(preview_tex);
+                                    preview_tex = ImTextureID_Invalid;
+                                }
+                                for (int s = 0; s < 2; ++s) {
+                                    if (preview_tex_ring[s] != ImTextureID_Invalid) {
+                                        imgui.unregister_texture(preview_tex_ring[s]);
+                                        preview_tex_ring[s] = ImTextureID_Invalid;
+                                    }
+                                    transformed_ring[s].create(vk, canvas_w, canvas_h, &err);
+                                    composited_ring[s].create(vk, canvas_w, canvas_h, &err);
+                                    preview_tex_ring[s] = imgui.register_texture(
+                                        composited_ring[s].view(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                                }
+                                transformed.create(vk, canvas_w, canvas_h, &err);
+                                base.create(vk, canvas_w, canvas_h, &err);
+                                comp_ping.create(vk, canvas_w, canvas_h, &err);
+                                composited.create(vk, canvas_w, canvas_h, &err);
+                                base.clear_cpu(0, 0, 0, 255);
+                                preview_tex = imgui.register_texture(
+                                    composited.view(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                            }
+                            if (cached_preview_override != sg || last_preview_slot == 2) {
+                                cached_preview_override = sg;
+                                dirty = true;
+                            }
+                            active_video_path = vmedia->path;
+                            last_decoded_src_time = -1.0;
+                        }
+                    } else {
+                    if (cached_preview_override &&
+                        still_gpu_cache.count(active_video_path) > 0 &&
+                        cached_preview_override == &still_gpu_cache[active_video_path]) {
+                        cached_preview_override = nullptr;
+                        dirty = true;
+                    }
+                    const double src_t = active->source_time_at(tl_state.playhead - active->timeline_start);
                     const bool path_changed = settings.decode_on_main_thread
                                                   ? (active_video_path != vmedia->path || !decoder.is_open())
                                                   : (!async_decoder.is_open() || async_decoder.path() != vmedia->path);
@@ -1941,14 +2118,20 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                             last_scrub_seek_ns = now_ticks;
                             await_scrub_frame = true;
                         } else if (clip_changed && !tl_state.playhead_scrubbed) {
-                            // Active clip changed (e.g. reordered/split clips sharing the same file):
-                            // flush the ring buffer and seek straight to the new clip's source time.
-                            async_decoder.request_seek(src_t, true);
+                            // If this is a contiguous split (next clip picks up right where the
+                            // previous frame left off), keep streaming without flushing or seeking
+                            // so there is zero black-frame flash or hitch at the cut!
+                            const bool contiguous_split =
+                                (last_decoded_src_time >= 0.0 &&
+                                 std::abs(src_t - last_decoded_src_time) <= 0.12);
                             last_async_clip_id = active->id;
-                            last_decoded_src_time = -1.0;
-                            last_scrub_target_sec = src_t;
-                            last_scrub_seek_ns = now_ticks;
-                            await_scrub_frame = true;
+                            if (!contiguous_split) {
+                                async_decoder.request_seek(src_t, true);
+                                last_decoded_src_time = -1.0;
+                                last_scrub_target_sec = src_t;
+                                last_scrub_seek_ns = now_ticks;
+                                await_scrub_frame = true;
+                            }
                         } else if (scrub_released) {
                             const std::string ckey = Nv12LruCache::make_key(vmedia->path, src_t, project.fps);
                             if (const auto* cf = frame_cache.get(ckey); cf && cf->gpu.is_valid()) {
@@ -2038,6 +2221,7 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                             av_frame_unref(scratch_av);
                         }
                     }
+                    } // end !is_still_single
 
                     // Always evaluate active clip's OWN transform/color/FX/fades so properties
                     // edited on another selected clip (e.g. a Text layer) NEVER leak onto this clip!
@@ -2069,6 +2253,16 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                     const float ev_cf = active->effects.crop_feather.empty()
                                             ? active->crop_feather
                                             : ev.crop_feather;
+                    const uint32_t ev_ck_on = active->chroma_enabled ? 1u : 0u;
+                    const float ev_ck_sim = active->effects.chroma_similarity.empty()
+                                                ? active->chroma_similarity
+                                                : ev.chroma_similarity;
+                    const float ev_ck_sm = active->effects.chroma_smoothness.empty()
+                                               ? active->chroma_smoothness
+                                               : ev.chroma_smoothness;
+                    const float ev_ck_sp = active->effects.chroma_spill.empty()
+                                               ? active->chroma_spill
+                                               : ev.chroma_spill;
                     const bool params_diff =
                         (std::abs(tc.pos_x - ev.pos_x) > 1e-4f) ||
                         (std::abs(tc.pos_y - ev.pos_y) > 1e-4f) ||
@@ -2086,6 +2280,13 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                         (std::abs(tc.crop_top - ev_ct) > 1e-4f) ||
                         (std::abs(tc.crop_bottom - ev_cb) > 1e-4f) ||
                         (std::abs(tc.crop_feather - ev_cf) > 1e-4f) ||
+                        (tc.chroma_enabled != ev_ck_on) ||
+                        (std::abs(tc.chroma_r - active->chroma_color[0]) > 1e-4f) ||
+                        (std::abs(tc.chroma_g - active->chroma_color[1]) > 1e-4f) ||
+                        (std::abs(tc.chroma_b - active->chroma_color[2]) > 1e-4f) ||
+                        (std::abs(tc.chroma_similarity - ev_ck_sim) > 1e-4f) ||
+                        (std::abs(tc.chroma_smoothness - ev_ck_sm) > 1e-4f) ||
+                        (std::abs(tc.chroma_spill - ev_ck_sp) > 1e-4f) ||
                         (std::abs(cp.opacity - new_op) > 1e-4f);
                     tc.pos_x = ev.pos_x;
                     tc.pos_y = ev.pos_y;
@@ -2103,6 +2304,13 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                     tc.crop_top = ev_ct;
                     tc.crop_bottom = ev_cb;
                     tc.crop_feather = ev_cf;
+                    tc.chroma_enabled = ev_ck_on;
+                    tc.chroma_r = active->chroma_color[0];
+                    tc.chroma_g = active->chroma_color[1];
+                    tc.chroma_b = active->chroma_color[2];
+                    tc.chroma_similarity = ev_ck_sim;
+                    tc.chroma_smoothness = ev_ck_sm;
+                    tc.chroma_spill = ev_ck_sp;
                     cp.opacity = new_op;
                     if (params_diff) {
                         dirty = true;
@@ -2115,7 +2323,9 @@ int run_splice_app(const std::string& media_path, int max_frames) {
         const uint32_t preview_slot = vk.current_frame_index() & 1u;
         if (export_job.active) {
             step_export_job();
-        } else if (dirty && src_frame.is_valid() && composited_ring[preview_slot].is_valid()) {
+        } else if (dirty && !cur_is_multi_layer && !rendered_multi_layer_this_frame &&
+                   (src_frame.is_valid() || (cached_preview_override && cached_preview_override->is_valid())) &&
+                   composited_ring[preview_slot].is_valid()) {
             // Defer preview compute pass directly into the swapchain command buffer
             // using this frame slot's OWN composited/transformed image (zero CPU fence stall
             // AND zero overwrite race with the previous frame in flight!).
@@ -2671,6 +2881,7 @@ int run_splice_app(const std::string& media_path, int max_frames) {
         ImGui::End();
 
         // Core panel 2: Timeline
+        tl_state.show_overlap_indicator = settings.show_overlap_indicator;
         splice::ui::draw_timeline_panel(project, cmd_stack, tl_state, &keybinds, &thumbs);
 
         // Optional panels (hidden by default; toggle via View menu)
@@ -2891,6 +3102,8 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                     changed = true;
                 }
                 splice::ui::hover_tooltip("Enable or disable hover tooltips across buttons, sliders, and panels");
+                changed |= ImGui::Checkbox("Show clip overlap indicator", &settings.show_overlap_indicator);
+                splice::ui::hover_tooltip("Highlight overlapping parts of clips (and their linked clips) in red on the timeline");
                 ImGui::SeparatorText("Playback");
                 if (ImGui::Checkbox("Decode on main thread", &settings.decode_on_main_thread)) {
                     async_decoder.close();
@@ -3203,12 +3416,27 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                           (cached_preview_override && cached_preview_override->is_valid())
                               ? *cached_preview_override
                               : src_frame;
+                      splice::gfx::TransformColorParams preview_tc = tc;
+                      const uint32_t dw = composited_ring[preview_slot].width();
+                      const uint32_t dh = composited_ring[preview_slot].height();
+                      if (active_preview_src.width() > 0 && active_preview_src.height() > 0 && dw > 0 && dh > 0) {
+                          const float src_a = static_cast<float>(active_preview_src.width()) /
+                                              static_cast<float>(active_preview_src.height());
+                          const float dst_a = static_cast<float>(dw) / static_cast<float>(dh);
+                          if (src_a > dst_a) {
+                              preview_tc.src_fit_x = 1.0f;
+                              preview_tc.src_fit_y = dst_a / src_a;
+                          } else {
+                              preview_tc.src_fit_x = src_a / dst_a;
+                              preview_tc.src_fit_y = 1.0f;
+                          }
+                      }
                       compute.record_preview_pass(cmd, preview_slot,
                                                   active_preview_src,
                                                   transformed_ring[preview_slot],
                                                   base,
                                                   composited_ring[preview_slot],
-                                                  tc, cp);
+                                                  preview_tc, cp);
                   })
                 : std::function<void(VkCommandBuffer)>{});
         if (!rendered) {

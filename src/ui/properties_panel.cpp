@@ -518,6 +518,78 @@ PropertiesPanelResult draw_properties_panel(core::Project& project,
             res.params_changed = true;
         }
 
+        ImGui::SeparatorText("Chroma Key (Green Screen)");
+        {
+            bool ck_on = clip.chroma_enabled;
+            if (ImGui::Checkbox("Enable Chroma Key", &ck_on)) {
+                auto before = project.tracks;
+                clip.chroma_enabled = ck_on;
+                commands.execute(
+                    std::make_unique<core::ProjectSnapshotCommand>("Toggle Chroma Key", before, project.tracks),
+                    project);
+                res.params_changed = true;
+            }
+            hover_tooltip("Remove green screen or any custom color from this image or video");
+
+            if (clip.chroma_enabled) {
+                auto apply_key_color = [&](const char* label, float r, float g, float b) {
+                    auto before = project.tracks;
+                    clip.chroma_color[0] = r;
+                    clip.chroma_color[1] = g;
+                    clip.chroma_color[2] = b;
+                    commands.execute(
+                        std::make_unique<core::ProjectSnapshotCommand>(label, before, project.tracks),
+                        project);
+                    res.params_changed = true;
+                };
+                if (ImGui::SmallButton("Green")) apply_key_color("Chroma Key Green", 0.0f, 1.0f, 0.0f);
+                hover_tooltip("Preset pure green screen (#00FF00)");
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Blue")) apply_key_color("Chroma Key Blue", 0.0f, 0.0f, 1.0f);
+                hover_tooltip("Preset pure blue screen (#0000FF)");
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Magenta")) apply_key_color("Chroma Key Magenta", 1.0f, 0.0f, 1.0f);
+                hover_tooltip("Preset magenta screen (#FF00FF)");
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Cyan")) apply_key_color("Chroma Key Cyan", 0.0f, 1.0f, 1.0f);
+                hover_tooltip("Preset cyan screen (#00FFFF)");
+
+                static std::vector<core::Track> ck_color_before;
+                static bool ck_color_dragging = false;
+                if (ImGui::ColorEdit3("Key Color", clip.chroma_color)) {
+                    res.params_changed = true;
+                }
+                if (ImGui::IsItemActivated()) {
+                    ck_color_before = project.tracks;
+                    ck_color_dragging = true;
+                }
+                if (ck_color_dragging && ImGui::IsItemDeactivatedAfterEdit()) {
+                    commands.execute(
+                        std::make_unique<core::ProjectSnapshotCommand>("Chroma Key Color", ck_color_before, project.tracks),
+                        project);
+                    ck_color_dragging = false;
+                    res.params_changed = true;
+                }
+                hover_tooltip("Pick the exact background color to make transparent");
+
+                float ui_sim = clip.effects.chroma_similarity.empty() ? clip.chroma_similarity : ev.chroma_similarity;
+                float ui_sm = clip.effects.chroma_smoothness.empty() ? clip.chroma_smoothness : ev.chroma_smoothness;
+                float ui_sp = clip.effects.chroma_spill.empty() ? clip.chroma_spill : ev.chroma_spill;
+                if (keyable_slider("Similarity", "chroma_similarity", &ui_sim, 0.0f, 1.0f, "%.2f",
+                                   project, commands, clip, tl_state, local_time, icons)) {
+                    clip.chroma_similarity = ui_sim; res.params_changed = true;
+                }
+                if (keyable_slider("Smoothness", "chroma_smoothness", &ui_sm, 0.0f, 0.5f, "%.2f",
+                                   project, commands, clip, tl_state, local_time, icons)) {
+                    clip.chroma_smoothness = ui_sm; res.params_changed = true;
+                }
+                if (keyable_slider("Spill", "chroma_spill", &ui_sp, 0.0f, 1.0f, "%.2f",
+                                   project, commands, clip, tl_state, local_time, icons)) {
+                    clip.chroma_spill = ui_sp; res.params_changed = true;
+                }
+            }
+        }
+
         ImGui::SeparatorText("Speed & Retiming");
         const bool is_frozen = (std::abs(clip.speed) <= 1e-4f);
         auto apply_speed_to_group = [&](float new_sp, bool clear_rev = false) {

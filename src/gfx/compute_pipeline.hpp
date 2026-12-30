@@ -29,11 +29,19 @@ struct TransformColorParams {
     float crop_top = 0.0f;
     float crop_bottom = 0.0f;
     float crop_feather = 0.0f;
+    float src_fit_x = 1.0f;
+    float src_fit_y = 1.0f;
+    uint32_t chroma_enabled = 0;
+    float chroma_r = 0.0f;
+    float chroma_g = 1.0f;
+    float chroma_b = 0.0f;
+    float chroma_similarity = 0.40f;
+    float chroma_smoothness = 0.10f;
+    float chroma_spill = 0.50f;
     float pad_c0 = 0.0f;
     float pad_c1 = 0.0f;
-    float pad_c2 = 0.0f;
 };
-static_assert(sizeof(TransformColorParams) == 80);
+static_assert(sizeof(TransformColorParams) == 112);
 
 enum class BlendMode : uint32_t {
     Normal = 0,
@@ -45,7 +53,7 @@ enum class BlendMode : uint32_t {
 struct CompositeParams {
     float opacity = 1.0f;
     uint32_t blend_mode = 0;
-    uint32_t pad0 = 0;
+    uint32_t is_first_layer = 0;
     uint32_t pad1 = 0;
 };
 static_assert(sizeof(CompositeParams) == 16);

@@ -16,6 +16,8 @@ struct EditState {
     bool typing = false;
     bool typing_just_started = false;
     bool was_dragging = false;
+    bool shift_drag = false;          // true once Shift has been used during this drag
+    bool shift_released_stop = false; // stop sliding once Shift is released mid-drag until mouse up
     float last_mouse_x = 0.0f;
     float value_at_press = 0.0f;
     double last_press_time = -1.0;
@@ -131,6 +133,8 @@ PrecisionSliderResult precision_slider_float(const char* label,
 
     if (active && !st.was_dragging) {
         st.was_dragging = true;
+        st.shift_drag = io.KeyShift;
+        st.shift_released_stop = false;
         st.last_mouse_x = io.MousePos.x;
         // Record value at press so a double-click doesn't leave a stray click jump.
         if (st.last_press_time < 0.0 || (ImGui::GetTime() - st.last_press_time) > 0.45) {
@@ -140,25 +144,38 @@ PrecisionSliderResult precision_slider_float(const char* label,
         res.drag_started = true;
     } else if (!active && st.was_dragging) {
         st.was_dragging = false;
+        st.shift_drag = false;
+        st.shift_released_stop = false;
         res.drag_ended = true;
     }
 
     if (active && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
-        const float prev_val = *value;
-        const float dx = io.MousePos.x - st.last_mouse_x;
-        if (io.KeyShift) {
-            // Precision mode: strictly 0.1x relative delta from the actual value.
-            const float fine_delta = (dx / track_w) * base_span * 0.10f;
-            *value = prev_val + fine_delta;
-            if (g_tooltips_enabled) ImGui::SetTooltip("Precision mode (Shift): 0.1x speed");
-        } else {
-            // Normal drag: direct mapping along the slider track.
-            const float t = std::clamp((io.MousePos.x - track_min_x) / track_w, 0.0f, 1.0f);
-            *value = cur_min + t * display_span;
+        if (io.KeyShift && !st.shift_released_stop) {
+            st.shift_drag = true;
+        } else if (st.shift_drag && !io.KeyShift) {
+            // User released Shift before lifting Left Mouse: freeze the value until release.
+            st.shift_released_stop = true;
         }
-        st.last_mouse_x = io.MousePos.x;
-        if (std::abs(*value - prev_val) > 1e-7f) {
-            res.changed = true;
+
+        if (!st.shift_released_stop) {
+            const float prev_val = *value;
+            const float dx = io.MousePos.x - st.last_mouse_x;
+            if (io.KeyShift) {
+                // Precision mode: strictly 0.1x relative delta from the actual value.
+                const float fine_delta = (dx / track_w) * base_span * 0.10f;
+                *value = prev_val + fine_delta;
+                if (g_tooltips_enabled) ImGui::SetTooltip("Precision mode (Shift): 0.1x speed");
+            } else {
+                // Normal drag: direct mapping along the slider track.
+                const float t = std::clamp((io.MousePos.x - track_min_x) / track_w, 0.0f, 1.0f);
+                *value = cur_min + t * display_span;
+            }
+            st.last_mouse_x = io.MousePos.x;
+            if (std::abs(*value - prev_val) > 1e-7f) {
+                res.changed = true;
+            }
+        } else {
+            st.last_mouse_x = io.MousePos.x;
         }
     }
 

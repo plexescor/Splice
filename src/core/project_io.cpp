@@ -172,7 +172,10 @@ bool save_project(const Project& project, const std::string& path, std::string* 
                     << c.blur_strength << '|' << c.vignette_strength << '|' << c.vignette_radius << '|'
                     << (c.enabled ? 1 : 0) << '|' << c.speed << '|' << (c.reversed ? 1 : 0) << '|'
                     << c.crop_left << '|' << c.crop_right << '|' << c.crop_top << '|'
-                    << c.crop_bottom << '|' << c.crop_feather << '\n';
+                    << c.crop_bottom << '|' << c.crop_feather << '|'
+                    << (c.chroma_enabled ? 1 : 0) << '|'
+                    << c.chroma_color[0] << '|' << c.chroma_color[1] << '|' << c.chroma_color[2] << '|'
+                    << c.chroma_similarity << '|' << c.chroma_smoothness << '|' << c.chroma_spill << '\n';
             }
 
             write_keyframe_track(out, "pos_x", c.effects.pos_x, 0.0f);
@@ -193,6 +196,9 @@ bool save_project(const Project& project, const std::string& path, std::string* 
             write_keyframe_track(out, "crop_bottom", c.effects.crop_bottom, 0.0f);
             write_keyframe_track(out, "crop_feather", c.effects.crop_feather, 0.0f);
             write_keyframe_track(out, "speed", c.effects.speed, 1.0f);
+            write_keyframe_track(out, "chroma_similarity", c.effects.chroma_similarity, 0.40f);
+            write_keyframe_track(out, "chroma_smoothness", c.effects.chroma_smoothness, 0.10f);
+            write_keyframe_track(out, "chroma_spill", c.effects.chroma_spill, 0.50f);
         }
     }
 
@@ -308,6 +314,15 @@ bool load_project(const std::string& path, Project& out_project, std::string* ou
                 c.crop_top = std::clamp(std::stof(f[31]), 0.0f, 0.49f);
                 c.crop_bottom = std::clamp(std::stof(f[32]), 0.0f, 0.49f);
                 c.crop_feather = std::clamp(std::stof(f[33]), 0.0f, 0.25f);
+            }
+            if (f.size() >= 41) {
+                c.chroma_enabled = (f[34] != "0");
+                c.chroma_color[0] = std::clamp(std::stof(f[35]), 0.0f, 1.0f);
+                c.chroma_color[1] = std::clamp(std::stof(f[36]), 0.0f, 1.0f);
+                c.chroma_color[2] = std::clamp(std::stof(f[37]), 0.0f, 1.0f);
+                c.chroma_similarity = std::clamp(std::stof(f[38]), 0.0f, 1.0f);
+                c.chroma_smoothness = std::clamp(std::stof(f[39]), 0.0f, 0.5f);
+                c.chroma_spill = std::clamp(std::stof(f[40]), 0.0f, 1.0f);
             }
         } else if (f[0] == "KFTRACK" && f.size() >= 3 &&
                    !proj.tracks.empty() && !proj.tracks.back().clips.empty()) {

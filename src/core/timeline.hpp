@@ -93,6 +93,9 @@ struct EvaluatedClipEffects {
     float crop_bottom = 0.0f;
     float crop_feather = 0.0f;
     float speed = 1.0f;
+    float chroma_similarity = 0.40f;
+    float chroma_smoothness = 0.10f;
+    float chroma_spill = 0.50f;
 };
 
 struct ClipEffects {
@@ -114,6 +117,9 @@ struct ClipEffects {
     KeyframeTrack<float> crop_bottom{0.0f};
     KeyframeTrack<float> crop_feather{0.0f};
     KeyframeTrack<float> speed{1.0f};
+    KeyframeTrack<float> chroma_similarity{0.40f};
+    KeyframeTrack<float> chroma_smoothness{0.10f};
+    KeyframeTrack<float> chroma_spill{0.50f};
 
     [[nodiscard]] EvaluatedClipEffects evaluate(double clip_local_time) const noexcept;
     [[nodiscard]] KeyframeTrack<float>* param_by_name(std::string_view name) noexcept;
@@ -194,6 +200,13 @@ struct Clip {
     float crop_top = 0.0f;           // 0.0..0.49
     float crop_bottom = 0.0f;        // 0.0..0.49
     float crop_feather = 0.0f;       // 0.0..0.2
+
+    // Chroma Key (green screen / custom color removal)
+    bool chroma_enabled = false;
+    float chroma_color[3] = {0.0f, 1.0f, 0.0f}; // default pure green
+    float chroma_similarity = 0.40f; // 0.0..1.0
+    float chroma_smoothness = 0.10f; // 0.0..0.5
+    float chroma_spill = 0.50f;      // 0.0..1.0
 
     [[nodiscard]] bool is_generator() const noexcept { return kind != ClipKind::Media; }
     [[nodiscard]] bool is_adjustment_layer() const noexcept { return kind == ClipKind::AdjustmentLayer; }

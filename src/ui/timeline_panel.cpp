@@ -293,12 +293,17 @@ bool action_delete(core::Project& project, core::CommandStack& commands,
                                    : std::unordered_map<core::ClipId, ClipAnimSnap>{};
     if (state.selected_clips.size() > 1) {
         auto before = project.tracks;
+        std::unordered_set<core::ClipId> to_delete;
+        for (const core::ClipId sid : state.selected_clips) {
+            const auto grp = collect_linked_group(project, sid);
+            to_delete.insert(grp.begin(), grp.end());
+        }
         bool removed_any = false;
         for (auto& tr : project.tracks) {
             if (tr.locked) continue;
             auto old_sz = tr.clips.size();
             std::erase_if(tr.clips, [&](const core::Clip& c) {
-                return state.selected_clips.count(c.id) > 0;
+                return to_delete.count(c.id) > 0;
             });
             if (tr.clips.size() != old_sz) removed_any = true;
         }
@@ -314,9 +319,9 @@ bool action_delete(core::Project& project, core::CommandStack& commands,
         const auto id = *state.selected_clip;
         bool ok = false;
         if (ripple) {
-            // Selected specific clip: ripple delete ONLY on that clip's specific track.
+            // Selected specific clip: ripple delete on that track + delete its linked clips.
             ok = commands.execute(
-                std::make_unique<core::RippleDeleteCommand>(id, core::RippleScope::CurrentTrack, false), project);
+                std::make_unique<core::RippleDeleteCommand>(id, core::RippleScope::CurrentTrack, true), project);
         } else {
             ok = commands.execute(
                 std::make_unique<core::DeleteClipCommand>(id, true), project);
@@ -1131,7 +1136,7 @@ void draw_timeline_panel(core::Project& project,
 
         auto is_buried_edge = [&](const core::Track& tr, core::ClipId self_id, double edge_t) -> bool {
             for (const auto& other : tr.clips) {
-                if (other.id == self_id) continue;
+                if (other.id == self_id || other.id == ignore_clip) continue;
                 if (edge_t > other.timeline_start + 1e-4 && edge_t < other.timeline_end() - 1e-4) {
                     return true;
                 }
@@ -1292,6 +1297,91 @@ void draw_timeline_panel(core::Project& project,
                 } else if (c.linked_clip.has_value() && *c.linked_clip == cur &&
                            linked_selected.insert(c.id).second) {
                     frontier.push_back(c.id);
+                }
+            }
+        }
+    }
+
+    // Precompute overlapping intervals on each track (all clip types) AND propagate
+    // those overlap ranges to linked sibling clips so the whole linked group lights up red.
+    struct ClipOverlapSpan {
+        double start = 0.0;
+        double end = 0.0;
+        bool is_linked_propagation = false;
+        std::string track_name;
+        std::string clip_a;
+        std::string clip_b;
+    };
+    std::unordered_map<core::ClipId, std::vector<ClipOverlapSpan>> clip_overlaps;
+    if (state.show_overlap_indicator) {
+        auto compute_draw_start = [&](const core::Clip& c) -> double {
+            double anim_offset = 0.0;
+            if (auto oit = state.clip_visual_offsets.find(c.id);
+                oit != state.clip_visual_offsets.end()) {
+                const double p = std::clamp(
+                    (anim_now - oit->second.start_time) / std::max(0.01, oit->second.duration),
+                    0.0, 1.0);
+                const double inv = 1.0 - p;
+                anim_offset = oit->second.start_offset_sec * (inv * inv * inv);
+            }
+            const double drag_dx_sec = drag_preview_start - drag_start_orig;
+            double ds = c.timeline_start + anim_offset;
+            if (dragging_clip && !drag_copy_mode &&
+                (drag_clip_id == c.id || linked_selected.count(c.id) > 0)) {
+                ds = std::max(0.0, c.timeline_start + drag_dx_sec);
+            }
+            return ds;
+        };
+
+        // Fast lookup of ClipId -> (clip draw span) for linked propagation
+        struct DrawClipInfo {
+            double start = 0.0;
+            double end = 0.0;
+            core::ClipId id = 0;
+        };
+        std::unordered_map<core::ClipId, DrawClipInfo> draw_info;
+        for (const auto& tr : project.tracks) {
+            for (const auto& c : tr.clips) {
+                const double s = compute_draw_start(c);
+                draw_info[c.id] = {s, s + c.duration(), c.id};
+            }
+        }
+
+        for (const auto& tr : project.tracks) {
+            const size_t n = tr.clips.size();
+            for (size_t i = 0; i < n; ++i) {
+                const auto& ca = tr.clips[i];
+                const double a0 = draw_info[ca.id].start;
+                const double a1 = draw_info[ca.id].end;
+                for (size_t j = i + 1; j < n; ++j) {
+                    const auto& cb = tr.clips[j];
+                    const double b0 = draw_info[cb.id].start;
+                    const double b1 = draw_info[cb.id].end;
+                    const double ov0 = std::max(a0, b0);
+                    const double ov1 = std::min(a1, b1);
+                    if (ov1 - ov0 > 1e-4) {
+                        const std::string la = ca.label.empty() ? "Clip" : ca.label;
+                        const std::string lb = cb.label.empty() ? "Clip" : cb.label;
+                        clip_overlaps[ca.id].push_back({ov0, ov1, false, tr.name, la, lb});
+                        clip_overlaps[cb.id].push_back({ov0, ov1, false, tr.name, la, lb});
+
+                        // Also highlight the overlapping region on any linked sibling clips
+                        auto propagate = [&](core::ClipId src_id) {
+                            const auto grp = collect_linked_group(project, src_id);
+                            for (const core::ClipId gid : grp) {
+                                if (gid == ca.id || gid == cb.id) continue;
+                                auto dit = draw_info.find(gid);
+                                if (dit == draw_info.end()) continue;
+                                const double lov0 = std::max(ov0, dit->second.start);
+                                const double lov1 = std::min(ov1, dit->second.end);
+                                if (lov1 - lov0 > 1e-4) {
+                                    clip_overlaps[gid].push_back({lov0, lov1, true, tr.name, la, lb});
+                                }
+                            }
+                        };
+                        propagate(ca.id);
+                        propagate(cb.id);
+                    }
                 }
             }
         }
@@ -1620,6 +1710,51 @@ void draw_timeline_panel(core::Project& project,
                             is_disabled ? IM_COL32(150, 156, 166, 200) : col_text,
                             title.c_str());
                 dl->PopClipRect();
+            }
+
+            if (state.show_overlap_indicator) {
+                if (auto ovit = clip_overlaps.find(clip.id); ovit != clip_overlaps.end()) {
+                    for (const auto& ov : ovit->second) {
+                        const float ox0 = std::max(cmin.x, timeline_x0 + static_cast<float>(ov.start * state.pixels_per_second) - state.scroll_x);
+                        const float ox1 = std::min(cmax.x, timeline_x0 + static_cast<float>(ov.end * state.pixels_per_second) - state.scroll_x);
+                        if (ox1 - ox0 < 1.0f) continue;
+
+                        const ImVec2 omin(ox0, cmin.y);
+                        const ImVec2 omax(ox1, cmax.y);
+                        // Bright translucent red fill + diagonal hazard stripes + crisp red outline
+                        dl->AddRectFilled(omin, omax, IM_COL32(224, 38, 38, 170), 3.0f);
+                        dl->PushClipRect(omin, omax, true);
+                        const float h = omax.y - omin.y;
+                        for (float sx = omin.x - h; sx < omax.x + h; sx += 10.0f) {
+                            dl->AddLine(ImVec2(sx, omax.y), ImVec2(sx + h, omin.y),
+                                        IM_COL32(255, 110, 110, 95), 1.5f);
+                        }
+                        dl->PopClipRect();
+                        dl->AddRect(omin, omax, IM_COL32(255, 78, 78, 255), 3.0f, 0, 1.5f);
+
+                        if (canvas_hovered && mouse_in_pane && tooltips_enabled() &&
+                            mouse.x >= omin.x && mouse.x <= omax.x &&
+                            mouse.y >= omin.y && mouse.y <= omax.y) {
+                            const double ov_dur = ov.end - ov.start;
+                            if (ov.is_linked_propagation) {
+                                ImGui::SetTooltip(
+                                    "Linked Clip Overlap\n"
+                                    "A linked clip on %s is overlapping:\n"
+                                    "  '%s'  &  '%s'\n"
+                                    "Range: %.2f s - %.2f s (%.2f s)",
+                                    ov.track_name.c_str(), ov.clip_a.c_str(), ov.clip_b.c_str(),
+                                    ov.start, ov.end, ov_dur);
+                            } else {
+                                ImGui::SetTooltip(
+                                    "Clip Overlap on %s\n"
+                                    "  '%s'  &  '%s'\n"
+                                    "Range: %.2f s - %.2f s (%.2f s)",
+                                    ov.track_name.c_str(), ov.clip_a.c_str(), ov.clip_b.c_str(),
+                                    ov.start, ov.end, ov_dur);
+                            }
+                        }
+                    }
+                }
             }
 
             // Left / Right edge trim & extend handles (all clip types: video, audio, image, text, FX)

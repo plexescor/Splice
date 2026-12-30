@@ -25,6 +25,7 @@ struct AppSettings {
     float master_volume = 1.0f;
     float ui_scale = 1.0f; // Global editor UI scale (0.75..2.0, default 1.0)
     bool show_tooltips = true; // Global hover tooltip toggle
+    bool show_overlap_indicator = true; // Highlight overlapping clips & linked overlaps in red
     // Lazy LRU NV12 frame cache & export queue budget
     int cache_limit_mode = 0;        // 0 = Auto (% of system VRAM budget), 1 = Manual (GiB)
     float cache_vram_percent = 50.0f; // 10..100% (default 50%)

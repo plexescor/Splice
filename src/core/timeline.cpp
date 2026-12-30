@@ -24,6 +24,9 @@ EvaluatedClipEffects ClipEffects::evaluate(double clip_local_time) const noexcep
         .crop_bottom = crop_bottom.evaluate(clip_local_time),
         .crop_feather = crop_feather.evaluate(clip_local_time),
         .speed = speed.evaluate(clip_local_time),
+        .chroma_similarity = chroma_similarity.evaluate(clip_local_time),
+        .chroma_smoothness = chroma_smoothness.evaluate(clip_local_time),
+        .chroma_spill = chroma_spill.evaluate(clip_local_time),
     };
 }
 
@@ -46,6 +49,9 @@ KeyframeTrack<float>* ClipEffects::param_by_name(std::string_view name) noexcept
     if (name == "crop_bottom") return &crop_bottom;
     if (name == "crop_feather") return &crop_feather;
     if (name == "speed") return &speed;
+    if (name == "chroma_similarity") return &chroma_similarity;
+    if (name == "chroma_smoothness") return &chroma_smoothness;
+    if (name == "chroma_spill") return &chroma_spill;
     return nullptr;
 }
 
@@ -68,6 +74,9 @@ const KeyframeTrack<float>* ClipEffects::param_by_name(std::string_view name) co
     if (name == "crop_bottom") return &crop_bottom;
     if (name == "crop_feather") return &crop_feather;
     if (name == "speed") return &speed;
+    if (name == "chroma_similarity") return &chroma_similarity;
+    if (name == "chroma_smoothness") return &chroma_smoothness;
+    if (name == "chroma_spill") return &chroma_spill;
     return nullptr;
 }
 
