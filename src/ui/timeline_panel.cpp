@@ -80,35 +80,62 @@ void draw_audio_waveform(ImDrawList* dl,
     }
 
     const float mid_y = (clip_min.y + clip_max.y) * 0.5f + 5.0f;
-    const float max_amp = (h * 0.36f);
-    const float step = 3.0f;
-    const int num_bars = static_cast<int>(w / step);
+    const float max_amp = (h * 0.38f);
+    const int num_cols = std::max(1, static_cast<int>(w));
+    const double clip_dur = std::max(1e-4, clip.duration());
 
     const auto* peaks = (media && media->duration > 0.0)
                             ? media->peaks_for_stream(clip.audio_stream_index)
                             : nullptr;
+    const size_t n_peaks = peaks ? peaks->size() : 0;
+
     dl->PushClipRect(clip_min, clip_max, true);
-    for (int i = 0; i < num_bars; ++i) {
-        const float u = (static_cast<float>(i) + 0.5f) / static_cast<float>(std::max(1, num_bars));
-        const double src_t = clip.in_point + u * clip.duration();
+    // Faint zero-crossing center line
+    const ImU32 center_col = (wave_col & 0x00FFFFFFu) | 0x55000000u;
+    dl->AddLine(ImVec2(clip_min.x, mid_y), ImVec2(clip_max.x, mid_y), center_col, 1.0f);
 
-        float amp = 0.2f;
-        if (peaks && !peaks->empty()) {
-            const double norm = std::clamp(src_t / media->duration, 0.0, 1.0);
-            const size_t idx = std::min(
-                peaks->size() - 1,
-                static_cast<size_t>(norm * static_cast<double>(peaks->size())));
-            amp = std::clamp((*peaks)[idx] * track_volume, 0.02f, 1.35f);
-        } else {
-            amp = std::clamp((0.15f + 0.45f * std::abs(std::sin(static_cast<float>(src_t) * 7.3f) *
-                                                       std::cos(static_cast<float>(src_t) * 2.1f))) *
-                                 track_volume,
-                             0.02f, 1.35f);
+    if (n_peaks > 0) {
+        // Draw a continuous, filled min/max peak envelope (1px columns, zero gaps)
+        // taking the TRUE max across every bin spanning each pixel column so sharp
+        // transients never disappear when zoomed out!
+        for (int i = 0; i < num_cols; ++i) {
+            const double u0 = static_cast<double>(i) / static_cast<double>(num_cols);
+            const double u1 = static_cast<double>(i + 1) / static_cast<double>(num_cols);
+            const double st0 = clip.source_time_at(u0 * clip_dur);
+            const double st1 = clip.source_time_at(u1 * clip_dur);
+            const double t_lo = std::min(st0, st1);
+            const double t_hi = std::max(st0, st1);
+
+            const double norm0 = std::clamp(t_lo / media->duration, 0.0, 1.0);
+            const double norm1 = std::clamp(t_hi / media->duration, 0.0, 1.0);
+            size_t idx0 = std::min(n_peaks - 1, static_cast<size_t>(norm0 * static_cast<double>(n_peaks)));
+            size_t idx1 = std::min(n_peaks - 1, static_cast<size_t>(norm1 * static_cast<double>(n_peaks)));
+            if (idx1 < idx0) std::swap(idx0, idx1);
+
+            float peak = 0.0f;
+            for (size_t k = idx0; k <= idx1; ++k) {
+                if ((*peaks)[k] > peak) peak = (*peaks)[k];
+            }
+            const float amp = std::clamp(peak * track_volume, 0.0f, 1.35f);
+            const float half_h = std::min(h * 0.44f, amp * max_amp);
+            if (half_h < 0.75f) continue;
+
+            const float x = clip_min.x + static_cast<float>(i) + 0.5f;
+            dl->AddLine(ImVec2(x, mid_y - half_h), ImVec2(x, mid_y + half_h), wave_col, 1.0f);
         }
-
-        const float x = clip_min.x + i * step + 1.0f;
-        const float bar_h = std::max(1.0f, std::min(h * 0.45f, amp * max_amp));
-        dl->AddLine(ImVec2(x, mid_y - bar_h), ImVec2(x, mid_y + bar_h), wave_col, 1.6f);
+    } else {
+        // Fallback placeholder when no audio peaks were extracted
+        for (int i = 0; i < num_cols; ++i) {
+            const double u = (static_cast<double>(i) + 0.5) / static_cast<double>(num_cols);
+            const double src_t = clip.source_time_at(u * clip_dur);
+            const float amp = std::clamp(
+                (0.15f + 0.35f * std::abs(std::sin(static_cast<float>(src_t) * 7.3f) *
+                                          std::cos(static_cast<float>(src_t) * 2.1f))) * track_volume,
+                0.02f, 1.0f);
+            const float half_h = std::min(h * 0.44f, amp * max_amp);
+            const float x = clip_min.x + static_cast<float>(i) + 0.5f;
+            dl->AddLine(ImVec2(x, mid_y - half_h), ImVec2(x, mid_y + half_h), wave_col, 1.0f);
+        }
     }
     dl->PopClipRect();
 }

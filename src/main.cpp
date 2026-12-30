@@ -418,6 +418,30 @@ int run_splice_app(const std::string& media_path, int max_frames) {
     ExportJob export_job;
     std::string export_status;
 
+    // Non-blocking background project loader (keeps UI at 60 FPS while parsing .splice
+    // and extracting per-stream audio waveforms on a worker thread, with live progress bar!)
+    struct ProjectLoadJob {
+        bool active = false;
+        bool is_create = false;
+        std::atomic<bool> done{false};
+        std::atomic<bool> ok{false};
+        std::atomic<float> progress{0.0f};
+        std::mutex mtx;
+        std::string status_text;
+        std::string error_text;
+        std::string path;
+        splice::core::Project loaded_project;
+        std::thread worker;
+        double create_start_sec = 0.0;
+
+        void join_if_needed() {
+            if (worker.joinable()) {
+                worker.join();
+            }
+        }
+    };
+    ProjectLoadJob proj_load_job;
+
     // Real SDL3 Audio playback (PipeWire/PulseAudio/ALSA via 48 kHz float32)
     splice::media::AudioPlayer audio_player;
     std::string audio_err;
@@ -696,9 +720,11 @@ int run_splice_app(const std::string& media_path, int max_frames) {
 
         std::vector<std::pair<int, std::vector<float>>> stream_peaks;
         std::vector<float> first_peaks;
+        const size_t wave_bins = std::clamp(
+            static_cast<size_t>(dur * 100.0), size_t{2048}, size_t{65536});
         for (size_t i = 0; i < audio_streams.size(); ++i) {
             auto p = splice::media::AudioPlayer::extract_waveform_peaks(
-                path, 256, audio_streams[i].stream_index);
+                path, wave_bins, audio_streams[i].stream_index);
             if (i == 0) first_peaks = p;
             stream_peaks.emplace_back(audio_streams[i].stream_index, std::move(p));
         }
@@ -858,6 +884,17 @@ int run_splice_app(const std::string& media_path, int max_frames) {
     };
 
     auto create_new_project = [&](const std::string& name, int w, int h, double fps) {
+        proj_load_job.join_if_needed();
+        proj_load_job.active = true;
+        proj_load_job.is_create = true;
+        proj_load_job.done.store(false);
+        proj_load_job.ok.store(true);
+        proj_load_job.progress.store(0.25f);
+        proj_load_job.create_start_sec = ImGui::GetTime();
+        {
+            std::lock_guard<std::mutex> lk(proj_load_job.mtx);
+            proj_load_job.status_text = "Creating project \"" + (name.empty() ? "Untitled Project" : name) + "\"...";
+        }
         reset_media_runtime_state();
         project = splice::core::Project{};
         project.name = name.empty() ? "Untitled Project" : name;
@@ -872,60 +909,83 @@ int run_splice_app(const std::string& media_path, int max_frames) {
     };
 
     auto do_load_project = [&](const std::string& path) -> bool {
-        splice::core::Project loaded;
-        std::string load_err;
-        if (!splice::core::load_project(path, loaded, &load_err)) {
-            status_toast = load_err;
-            return false;
+        proj_load_job.join_if_needed();
+        proj_load_job.active = true;
+        proj_load_job.is_create = false;
+        proj_load_job.done.store(false);
+        proj_load_job.ok.store(false);
+        proj_load_job.progress.store(0.05f);
+        proj_load_job.path = path;
+        proj_load_job.loaded_project = splice::core::Project{};
+        {
+            std::lock_guard<std::mutex> lk(proj_load_job.mtx);
+            proj_load_job.status_text = "Opening " + std::filesystem::path(path).filename().string() + "...";
+            proj_load_job.error_text.clear();
         }
-        reset_media_runtime_state();
-        project = std::move(loaded);
-        tl_state.playhead = std::max(0.0, project.saved_playhead);
-        tl_state.pixels_per_second = std::max(0.05f, project.saved_zoom_pps);
-        tl_state.scroll_x = std::max(0.0f, project.saved_scroll_x);
-        tl_state.video_scroll_y = std::max(0.0f, project.saved_video_scroll_y);
-        tl_state.audio_scroll_y = std::max(0.0f, project.saved_audio_scroll_y);
-        tl_state.video_pane_frac = std::clamp(project.saved_video_pane_frac, 0.1f, 0.9f);
-        tl_state.playhead_scrubbed = true;
-        current_project_path = path;
-        in_start_screen = false;
 
-        // Re-extract per-stream audio waveforms for media items that still exist on disk
-        for (auto& m : project.media_bin) {
-            if (m.has_audio && std::filesystem::exists(m.path)) {
-                const auto streams = splice::media::AudioPlayer::probe_audio_streams(m.path);
-                m.audio_stream_count = static_cast<int>(streams.size());
-                m.audio_stream_peaks.clear();
-                m.audio_peaks.clear();
-                for (size_t i = 0; i < streams.size(); ++i) {
-                    auto p = splice::media::AudioPlayer::extract_waveform_peaks(
-                        m.path, 512, streams[i].stream_index);
-                    if (i == 0) m.audio_peaks = p;
-                    m.audio_stream_peaks.emplace_back(streams[i].stream_index, std::move(p));
+        proj_load_job.worker = std::thread([&proj_load_job, path]() {
+            splice::core::Project loaded;
+            std::string load_err;
+            if (!splice::core::load_project(path, loaded, &load_err)) {
+                {
+                    std::lock_guard<std::mutex> lk(proj_load_job.mtx);
+                    proj_load_job.error_text = load_err;
+                    proj_load_job.status_text = load_err;
+                }
+                proj_load_job.ok.store(false);
+                proj_load_job.progress.store(1.0f);
+                proj_load_job.done.store(true, std::memory_order_release);
+                return;
+            }
+            proj_load_job.progress.store(0.20f);
+
+            // Count audio media items for smooth progress reporting
+            size_t total_audio_items = 0;
+            for (const auto& m : loaded.media_bin) {
+                if (m.has_audio && std::filesystem::exists(m.path)) {
+                    ++total_audio_items;
                 }
             }
-        }
 
-        splice::core::add_recent_project(project.name, path);
-        recent_projects = splice::core::load_recent_projects();
-
-        for (const auto& tr : project.tracks) {
-            if (tr.type != splice::core::TrackType::Video || tr.muted) continue;
-            bool found = false;
-            for (const auto& c : tr.clips) {
-                if (c.contains_time(0.0)) {
-                    if (const auto* m = project.find_media(c.media_id);
-                        m && std::filesystem::exists(m->path)) {
-                        loaded_media_label = m->name;
-                        decode_at_source_time(m->path, c.in_point, true);
+            size_t done_audio = 0;
+            for (auto& m : loaded.media_bin) {
+                if (m.has_audio && std::filesystem::exists(m.path)) {
+                    {
+                        std::lock_guard<std::mutex> lk(proj_load_job.mtx);
+                        proj_load_job.status_text =
+                            "Analyzing audio: " + m.name + " (" +
+                            std::to_string(done_audio + 1) + "/" +
+                            std::to_string(total_audio_items) + ")...";
                     }
-                    found = true;
-                    break;
+                    const auto streams = splice::media::AudioPlayer::probe_audio_streams(m.path);
+                    m.audio_stream_count = static_cast<int>(streams.size());
+                    m.audio_stream_peaks.clear();
+                    m.audio_peaks.clear();
+                    const size_t wave_bins = std::clamp(
+                        static_cast<size_t>(std::max(1.0, m.duration) * 100.0), size_t{2048}, size_t{65536});
+                    for (size_t i = 0; i < streams.size(); ++i) {
+                        auto p = splice::media::AudioPlayer::extract_waveform_peaks(
+                            m.path, wave_bins, streams[i].stream_index);
+                        if (i == 0) m.audio_peaks = p;
+                        m.audio_stream_peaks.emplace_back(streams[i].stream_index, std::move(p));
+                        const float sub_p = static_cast<float>(i + 1) / static_cast<float>(std::max<size_t>(1, streams.size()));
+                        const float frac = (static_cast<float>(done_audio) + sub_p) /
+                                           static_cast<float>(std::max<size_t>(1, total_audio_items));
+                        proj_load_job.progress.store(0.20f + 0.75f * frac);
+                    }
+                    ++done_audio;
                 }
             }
-            if (found) break;
-        }
-        status_toast = "Opened " + path;
+
+            {
+                std::lock_guard<std::mutex> lk(proj_load_job.mtx);
+                proj_load_job.status_text = "Finalizing project...";
+            }
+            proj_load_job.loaded_project = std::move(loaded);
+            proj_load_job.progress.store(1.0f);
+            proj_load_job.ok.store(true);
+            proj_load_job.done.store(true, std::memory_order_release);
+        });
         return true;
     };
 
@@ -3075,6 +3135,63 @@ int run_splice_app(const std::string& media_path, int max_frames) {
         }
         } // end editor (not start screen)
 
+        // Poll background project load / create progress bar (runs on BOTH Start Screen & Editor!)
+        if (proj_load_job.active) {
+            if (proj_load_job.is_create) {
+                const double elapsed = ImGui::GetTime() - proj_load_job.create_start_sec;
+                const float p = std::clamp(static_cast<float>(elapsed / 0.25), 0.25f, 1.0f);
+                proj_load_job.progress.store(p);
+                if (elapsed >= 0.25) {
+                    proj_load_job.active = false;
+                }
+            } else if (proj_load_job.done.load(std::memory_order_acquire)) {
+                proj_load_job.join_if_needed();
+                proj_load_job.active = false;
+                if (proj_load_job.ok.load()) {
+                    reset_media_runtime_state();
+                    project = std::move(proj_load_job.loaded_project);
+                    tl_state.playhead = std::max(0.0, project.saved_playhead);
+                    tl_state.pixels_per_second = std::max(0.05f, project.saved_zoom_pps);
+                    tl_state.scroll_x = std::max(0.0f, project.saved_scroll_x);
+                    tl_state.video_scroll_y = std::max(0.0f, project.saved_video_scroll_y);
+                    tl_state.audio_scroll_y = std::max(0.0f, project.saved_audio_scroll_y);
+                    tl_state.video_pane_frac = std::clamp(project.saved_video_pane_frac, 0.1f, 0.9f);
+                    tl_state.playhead_scrubbed = true;
+                    current_project_path = proj_load_job.path;
+                    in_start_screen = false;
+                    dirty = true;
+                    splice::core::add_recent_project(project.name, proj_load_job.path);
+                    recent_projects = splice::core::load_recent_projects();
+                    status_toast = "Opened " + proj_load_job.path;
+                } else {
+                    std::lock_guard<std::mutex> lk(proj_load_job.mtx);
+                    status_toast = proj_load_job.error_text;
+                }
+            }
+        }
+
+        if (proj_load_job.active) {
+            const ImVec2 center = ImGui::GetMainViewport()->GetCenter();
+            ImGui::SetNextWindowPos(center, ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+            ImGui::SetNextWindowSize(ImVec2(400.0f, 0.0f), ImGuiCond_Always);
+            if (ImGui::Begin("##proj_load_overlay", nullptr,
+                             ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+                             ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings)) {
+                ImGui::Text("%s", proj_load_job.is_create ? "Creating Project" : "Loading Project");
+                std::string st_copy;
+                {
+                    std::lock_guard<std::mutex> lk(proj_load_job.mtx);
+                    st_copy = proj_load_job.status_text;
+                }
+                ImGui::TextDisabled("%s", st_copy.c_str());
+                const float p = std::clamp(proj_load_job.progress.load(), 0.0f, 1.0f);
+                char pct_buf[32]{};
+                std::snprintf(pct_buf, sizeof(pct_buf), "%.0f%%", p * 100.0f);
+                ImGui::ProgressBar(p, ImVec2(-1.0f, 20.0f), pct_buf);
+            }
+            ImGui::End();
+        }
+
         const bool rendered = vk.render_frame(
             0.055f, 0.067f, 0.086f, 1.0f,
             [&](VkCommandBuffer cmd) {
@@ -3133,6 +3250,7 @@ int run_splice_app(const std::string& media_path, int max_frames) {
     }
 
     vk.wait_idle();
+    proj_load_job.join_if_needed();
     export_job.cancel_and_join();
     async_decoder.close();
     layer_decoders.clear();
