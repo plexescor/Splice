@@ -180,11 +180,11 @@ struct Clip {
     ClipKind kind = ClipKind::Media;
     TextClipProps text_props;
 
-    // Clip transitions (in / out)
+    // Clip transitions (in / out) — default 1.5s per side (3.0s total across a cut)
     TransitionKind transition_in = TransitionKind::None;
-    double transition_in_dur = 0.5;
+    double transition_in_dur = 1.5;
     TransitionKind transition_out = TransitionKind::None;
-    double transition_out_dur = 0.5;
+    double transition_out_dur = 1.5;
 
     // Extra video effects applied per-clip
     float blur_strength = 0.0f;      // 0..1

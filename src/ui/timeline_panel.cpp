@@ -1249,6 +1249,16 @@ void draw_timeline_panel(core::Project& project,
     static std::vector<core::Track> drag_edge_before;
     static std::vector<EdgeOrig> drag_edge_group;
 
+    // Green transition bar resize drag state (Shift = symmetric extend both sides of a cut)
+    static bool dragging_trans = false;
+    static bool dragging_trans_is_in = false;
+    static core::ClipId drag_trans_clip_id = 0;
+    static core::ClipId drag_trans_partner_id = 0;
+    static double drag_trans_orig_dur = 1.5;
+    static double drag_trans_partner_orig_dur = 1.5;
+    static float drag_trans_mouse_x0 = 0.0f;
+    static std::vector<core::Track> drag_trans_before;
+
     // Track management state (deferred apply so we never invalidate loop iterators)
     static bool rename_modal_open = false;
     static core::TrackId rename_track_id = 0;
@@ -1757,12 +1767,100 @@ void draw_timeline_panel(core::Project& project,
                 }
             }
 
+            // Green transition bars (In / Out) with draggable resize handles.
+            // Holding Shift while dragging extends/shrinks BOTH sides of the cut symmetrically.
+            bool over_trans_hit = false;
+            if (track.type == core::TrackType::Video) {
+                auto trans_short_name = [](core::TransitionKind tk) -> const char* {
+                    switch (tk) {
+                    case core::TransitionKind::CrossDissolve: return "Cross";
+                    case core::TransitionKind::DipToBlack: return "Black";
+                    case core::TransitionKind::DipToWhite: return "White";
+                    default: return "";
+                    }
+                };
+                auto draw_trans_bar = [&](bool is_in, core::TransitionKind tk, double dur_sec) {
+                    if (tk == core::TransitionKind::None || dur_sec <= 0.01) return;
+                    const float tpx = std::clamp(static_cast<float>(dur_sec * state.pixels_per_second),
+                                                 4.0f, std::max(4.0f, cmax.x - cmin.x));
+                    const ImVec2 tmin = is_in ? ImVec2(cmin.x, cmin.y) : ImVec2(cmax.x - tpx, cmin.y);
+                    const ImVec2 tmax = is_in ? ImVec2(cmin.x + tpx, cmax.y) : ImVec2(cmax.x, cmax.y);
+
+                    // Translucent green fill + diagonal fade ramp + crisp green border
+                    dl->AddRectFilled(tmin, tmax, IM_COL32(46, 204, 113, 125), 3.0f);
+                    if (is_in) {
+                        dl->AddLine(ImVec2(tmin.x, tmax.y - 2.0f), ImVec2(tmax.x, tmin.y + 2.0f),
+                                    IM_COL32(150, 255, 190, 220), 1.8f);
+                    } else {
+                        dl->AddLine(ImVec2(tmin.x, tmin.y + 2.0f), ImVec2(tmax.x, tmax.y - 2.0f),
+                                    IM_COL32(150, 255, 190, 220), 1.8f);
+                    }
+                    dl->AddRect(tmin, tmax, IM_COL32(82, 238, 146, 255), 3.0f, 0, 1.5f);
+                    if (tpx >= 40.0f) {
+                        char tbuf[48]{};
+                        std::snprintf(tbuf, sizeof(tbuf), "%s %.1fs", trans_short_name(tk), dur_sec);
+                        dl->PushClipRect(tmin, tmax, true);
+                        dl->AddText(ImVec2(tmin.x + 5.0f, (tmin.y + tmax.y) * 0.5f - 7.0f),
+                                    IM_COL32(235, 255, 240, 255), tbuf);
+                        dl->PopClipRect();
+                    }
+
+                    // Draggable inner edge handle to extend / shrink transition
+                    const float hx = is_in ? tmax.x : tmin.x;
+                    const bool over_h = canvas_hovered && mouse_in_pane && !track.locked && !scrubbing &&
+                                        !dragging_volume && !dragging_divider && !dragging_fade &&
+                                        !dragging_clip && !dragging_edge && !dragging_trans &&
+                                        std::abs(mouse.x - hx) <= 6.5f &&
+                                        mouse.y >= tmin.y && mouse.y <= tmax.y;
+                    if (over_h) {
+                        over_trans_hit = true;
+                        ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+                        dl->AddRectFilled(ImVec2(hx - 2.5f, tmin.y + 2.0f),
+                                          ImVec2(hx + 2.5f, tmax.y - 2.0f),
+                                          IM_COL32(190, 255, 210, 255), 1.5f);
+                        if (tooltips_enabled()) {
+                            ImGui::SetTooltip("%s Transition (%.2fs)\nDrag to resize  •  Hold Shift to resize both sides of the cut",
+                                              trans_short_name(tk), dur_sec);
+                        }
+                        if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+                            any_clip_clicked = true;
+                            dragging_trans = true;
+                            dragging_trans_is_in = is_in;
+                            drag_trans_clip_id = clip.id;
+                            drag_trans_orig_dur = dur_sec;
+                            drag_trans_mouse_x0 = mouse.x;
+                            drag_trans_before = project.tracks;
+                            drag_trans_partner_id = 0;
+                            drag_trans_partner_orig_dur = 0.0;
+                            // Find paired clip across the cut (if any) for Shift symmetric resize
+                            for (const auto& pc : track.clips) {
+                                if (pc.id == clip.id) continue;
+                                if (is_in && std::abs(pc.timeline_end() - clip.timeline_start) <= 0.15 &&
+                                    pc.transition_out != core::TransitionKind::None) {
+                                    drag_trans_partner_id = pc.id;
+                                    drag_trans_partner_orig_dur = pc.transition_out_dur;
+                                    break;
+                                } else if (!is_in && std::abs(pc.timeline_start - clip.timeline_end()) <= 0.15 &&
+                                           pc.transition_in != core::TransitionKind::None) {
+                                    drag_trans_partner_id = pc.id;
+                                    drag_trans_partner_orig_dur = pc.transition_in_dur;
+                                    break;
+                                }
+                            }
+                            state.selected_clip = clip.id;
+                        }
+                    }
+                };
+                draw_trans_bar(true, clip.transition_in, clip.transition_in_dur);
+                draw_trans_bar(false, clip.transition_out, clip.transition_out_dur);
+            }
+
             // Left / Right edge trim & extend handles (all clip types: video, audio, image, text, FX)
             constexpr float kEdgeHit = 7.0f;
             bool over_edge_hit = false;
-            if (canvas_hovered && mouse_in_pane && !track.locked && !scrubbing &&
+            if (!over_trans_hit && canvas_hovered && mouse_in_pane && !track.locked && !scrubbing &&
                 !dragging_volume && !dragging_divider && !dragging_fade && !dragging_clip &&
-                !dragging_edge && (cmax.x - cmin.x) >= 18.0f &&
+                !dragging_edge && !dragging_trans && (cmax.x - cmin.x) >= 18.0f &&
                 mouse.y >= cmin.y && mouse.y <= cmax.y) {
                 const bool on_left = (mouse.x >= cmin.x && mouse.x <= cmin.x + kEdgeHit);
                 const bool on_right = (mouse.x >= cmax.x - kEdgeHit && mouse.x <= cmax.x);
@@ -1801,7 +1899,7 @@ void draw_timeline_panel(core::Project& project,
             }
 
             // Click to select & begin drag-to-move (Shift+click toggles unlimited multi-selection)
-            if (!over_edge_hit && !dragging_edge &&
+            if (!over_trans_hit && !over_edge_hit && !dragging_edge && !dragging_trans &&
                 canvas_hovered && mouse_in_pane && !scrubbing && !dragging_volume &&
                 !dragging_divider && !dragging_fade && ImGui::IsMouseClicked(ImGuiMouseButton_Left) &&
                 mouse.x >= cmin.x && mouse.x <= cmax.x &&
@@ -1886,7 +1984,7 @@ void draw_timeline_panel(core::Project& project,
         mouse.y >= body_y0 && mouse.y <= audio_y1;
     if (canvas_hovered && mouse_in_lanes && !any_clip_clicked && !over_divider &&
         !scrubbing && !dragging_clip && !dragging_volume && !dragging_divider &&
-        !dragging_fade && !dragging_edge && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+        !dragging_fade && !dragging_edge && !dragging_trans && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
         if (!ImGui::GetIO().KeyShift) {
             state.clear_selection();
         }
@@ -2192,6 +2290,47 @@ void draw_timeline_panel(core::Project& project,
                 drag_vol_before.clear();
             }
             dragging_volume = false;
+        }
+    }
+
+    if (dragging_trans) {
+        if (ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+            ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+            const double dx_sec = static_cast<double>(mouse.x - drag_trans_mouse_x0) / std::max(1.0f, state.pixels_per_second);
+            const double delta = dragging_trans_is_in ? dx_sec : -dx_sec;
+            const bool sym = ImGui::GetIO().KeyShift;
+            auto loc = project.find_clip(drag_trans_clip_id);
+            if (loc.clip) {
+                const double new_dur = std::clamp(drag_trans_orig_dur + delta, 0.05, std::max(0.05, loc.clip->duration()));
+                if (dragging_trans_is_in) {
+                    loc.clip->transition_in_dur = new_dur;
+                } else {
+                    loc.clip->transition_out_dur = new_dur;
+                }
+            }
+            if (sym && drag_trans_partner_id != 0) {
+                auto ploc = project.find_clip(drag_trans_partner_id);
+                if (ploc.clip) {
+                    const double p_new = std::clamp(drag_trans_partner_orig_dur + delta, 0.05, std::max(0.05, ploc.clip->duration()));
+                    if (dragging_trans_is_in) {
+                        ploc.clip->transition_out_dur = p_new;
+                    } else {
+                        ploc.clip->transition_in_dur = p_new;
+                    }
+                }
+            }
+            if (tooltips_enabled()) {
+                ImGui::SetTooltip(sym ? "Symmetric resize (Shift): extending both sides of cut"
+                                      : "Resize transition (hold Shift for both sides)");
+            }
+        } else {
+            dragging_trans = false;
+            commands.execute(
+                std::make_unique<core::ProjectSnapshotCommand>(
+                    "Resize Transition", drag_trans_before, project.tracks),
+                project);
+            drag_trans_before.clear();
+            drag_trans_partner_id = 0;
         }
     }
 
@@ -2936,28 +3075,79 @@ void draw_timeline_panel(core::Project& project,
                 }
                 if (hit_clip) {
                     if (pl.type == EffectDragType::Transition) {
-                        const bool is_in = (mouse.x < (hit_x0 + hit_x1) * 0.5f);
-                        const float hx0 = is_in ? hit_x0 : (hit_x0 + hit_x1) * 0.5f;
-                        const float hx1 = is_in ? (hit_x0 + hit_x1) * 0.5f : hit_x1;
-                        dl->AddRectFilled(ImVec2(hx0, hit_y0 + 3.0f), ImVec2(hx1, hit_y0 + kTrackHeight - 3.0f),
-                                          IM_COL32(62, 224, 240, 65), 4.0f);
-                        dl->AddText(ImVec2(hx0 + 6.0f, hit_y0 + kTrackHeight * 0.5f - 7.0f),
-                                    IM_COL32(230, 250, 255, 255), is_in ? "IN" : "OUT");
-                        if (fx_peek->IsDelivery()) {
-                            auto before = project.tracks;
-                            const auto tk = static_cast<core::TransitionKind>(pl.sub_id);
-                            if (is_in) {
-                                hit_clip->transition_in = tk;
-                                if (hit_clip->transition_in_dur <= 0.05) hit_clip->transition_in_dur = 0.5;
-                            } else {
-                                hit_clip->transition_out = tk;
-                                if (hit_clip->transition_out_dur <= 0.05) hit_clip->transition_out_dur = 0.5;
+                        // Detect if hovering near a cut between two adjacent clips (apply 1.5s each side = 3.0s total)
+                        core::Clip* cut_prev = nullptr;
+                        core::Clip* cut_next = nullptr;
+                        float cut_x = 0.0f;
+                        const float kCutSnapPx = 26.0f;
+                        for (auto& tr : project.tracks) {
+                            if (tr.type != core::TrackType::Video || tr.locked) continue;
+                            for (size_t ci = 0; ci + 1 < tr.clips.size(); ++ci) {
+                                auto& a = tr.clips[ci];
+                                auto& b = tr.clips[ci + 1];
+                                if (std::abs(a.timeline_end() - b.timeline_start) <= 0.15) {
+                                    const float bx = timeline_x0 + static_cast<float>(b.timeline_start * state.pixels_per_second) - state.scroll_x;
+                                    if (std::abs(mouse.x - bx) <= kCutSnapPx &&
+                                        mouse.y >= hit_y0 && mouse.y < hit_y0 + kTrackHeight) {
+                                        cut_prev = &a;
+                                        cut_next = &b;
+                                        cut_x = bx;
+                                        break;
+                                    }
+                                }
                             }
-                            state.selected_clip = hit_clip->id;
-                            commands.execute(
-                                std::make_unique<core::ProjectSnapshotCommand>(
-                                    std::string("Drop Transition ") + pl.label, before, project.tracks),
-                                project);
+                            if (cut_prev) break;
+                        }
+                        if (cut_prev && cut_next) {
+                            const float half_w = 1.5f * state.pixels_per_second;
+                            const float px0 = std::max(timeline_x0 + static_cast<float>(cut_prev->timeline_start * state.pixels_per_second) - state.scroll_x, cut_x - half_w);
+                            const float px1 = std::min(timeline_x0 + static_cast<float>(cut_next->timeline_end() * state.pixels_per_second) - state.scroll_x, cut_x + half_w);
+                            dl->AddRectFilled(ImVec2(px0, hit_y0 + 3.0f), ImVec2(px1, hit_y0 + kTrackHeight - 3.0f),
+                                              IM_COL32(46, 204, 113, 120), 4.0f);
+                            dl->AddRect(ImVec2(px0, hit_y0 + 3.0f), ImVec2(px1, hit_y0 + kTrackHeight - 3.0f),
+                                        IM_COL32(82, 238, 146, 255), 4.0f, 0, 1.5f);
+                            dl->AddText(ImVec2(px0 + 6.0f, hit_y0 + kTrackHeight * 0.5f - 7.0f),
+                                        IM_COL32(235, 255, 240, 255), "CUT 3.0s");
+                            if (fx_peek->IsDelivery()) {
+                                auto before = project.tracks;
+                                const auto tk = static_cast<core::TransitionKind>(pl.sub_id);
+                                cut_prev->transition_out = tk;
+                                cut_prev->transition_out_dur = std::min(1.5, std::max(0.1, cut_prev->duration()));
+                                cut_next->transition_in = tk;
+                                cut_next->transition_in_dur = std::min(1.5, std::max(0.1, cut_next->duration()));
+                                state.selected_clip = cut_next->id;
+                                commands.execute(
+                                    std::make_unique<core::ProjectSnapshotCommand>(
+                                        std::string("Drop Cut Transition ") + pl.label, before, project.tracks),
+                                    project);
+                            }
+                        } else {
+                            const bool is_in = (mouse.x < (hit_x0 + hit_x1) * 0.5f);
+                            const float t_w = std::min(1.5f * state.pixels_per_second, (hit_x1 - hit_x0));
+                            const float hx0 = is_in ? hit_x0 : (hit_x1 - t_w);
+                            const float hx1 = is_in ? (hit_x0 + t_w) : hit_x1;
+                            dl->AddRectFilled(ImVec2(hx0, hit_y0 + 3.0f), ImVec2(hx1, hit_y0 + kTrackHeight - 3.0f),
+                                              IM_COL32(46, 204, 113, 120), 4.0f);
+                            dl->AddRect(ImVec2(hx0, hit_y0 + 3.0f), ImVec2(hx1, hit_y0 + kTrackHeight - 3.0f),
+                                        IM_COL32(82, 238, 146, 255), 4.0f, 0, 1.5f);
+                            dl->AddText(ImVec2(hx0 + 6.0f, hit_y0 + kTrackHeight * 0.5f - 7.0f),
+                                        IM_COL32(235, 255, 240, 255), is_in ? "IN 1.5s" : "OUT 1.5s");
+                            if (fx_peek->IsDelivery()) {
+                                auto before = project.tracks;
+                                const auto tk = static_cast<core::TransitionKind>(pl.sub_id);
+                                if (is_in) {
+                                    hit_clip->transition_in = tk;
+                                    hit_clip->transition_in_dur = std::min(1.5, std::max(0.1, hit_clip->duration()));
+                                } else {
+                                    hit_clip->transition_out = tk;
+                                    hit_clip->transition_out_dur = std::min(1.5, std::max(0.1, hit_clip->duration()));
+                                }
+                                state.selected_clip = hit_clip->id;
+                                commands.execute(
+                                    std::make_unique<core::ProjectSnapshotCommand>(
+                                        std::string("Drop Transition ") + pl.label, before, project.tracks),
+                                    project);
+                            }
                         }
                     } else {
                         dl->AddRectFilled(ImVec2(hit_x0, hit_y0 + 3.0f), ImVec2(hit_x1, hit_y0 + kTrackHeight - 3.0f),

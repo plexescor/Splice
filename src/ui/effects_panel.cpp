@@ -155,7 +155,7 @@ bool draw_effects_panel(core::Project& project,
                     pl.sub_id = static_cast<uint8_t>(kind);
                     std::snprintf(pl.label, sizeof(pl.label), "%s", name);
                     ImGui::SetDragDropPayload("SPLICE_EFFECT_ITEM", &pl, sizeof(pl));
-                    ImGui::Text("[Transition] %s — drop on clip left/right half", name);
+                    ImGui::Text("[Transition] %s — drop on cut (3s total) or clip edge (1.5s)", name);
                     ImGui::EndDragDropSource();
                 }
                 ImGui::PopStyleColor(2);
@@ -164,7 +164,7 @@ bool draw_effects_panel(core::Project& project,
                     if (ImGui::SmallButton("In")) {
                         auto before = project.tracks;
                         loc.clip->transition_in = kind;
-                        if (loc.clip->transition_in_dur <= 0.05) loc.clip->transition_in_dur = 0.5;
+                        if (loc.clip->transition_in_dur <= 0.05) loc.clip->transition_in_dur = 1.5;
                         commands.execute(
                             std::make_unique<core::ProjectSnapshotCommand>("Apply Transition In", before, project.tracks),
                             project);
@@ -174,7 +174,7 @@ bool draw_effects_panel(core::Project& project,
                     if (ImGui::SmallButton("Out")) {
                         auto before = project.tracks;
                         loc.clip->transition_out = kind;
-                        if (loc.clip->transition_out_dur <= 0.05) loc.clip->transition_out_dur = 0.5;
+                        if (loc.clip->transition_out_dur <= 0.05) loc.clip->transition_out_dur = 1.5;
                         commands.execute(
                             std::make_unique<core::ProjectSnapshotCommand>("Apply Transition Out", before, project.tracks),
                             project);

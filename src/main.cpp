@@ -1132,21 +1132,95 @@ int run_splice_app(const std::string& media_path, int max_frames) {
     struct ActiveVideoLayer {
         const splice::core::Track* track = nullptr;
         const splice::core::Clip* clip = nullptr;
+        double override_src_time = -1.0;   // >= 0 for CrossDissolve pre-roll/post-roll
+        float transition_opacity = -1.0f;  // >= 0 overrides clip's own CrossDissolve fade
+        bool is_dissolve_layer = false;    // keys decoder/GPU cache by clip->id so A/B never swap at cut!
     };
 
     // Returns ALL active video layers at time `t` in bottom-to-top compositing order
     // (V1 first, then V2 on top, V3 on top, ...).
+    // For true Cross Dissolve at a cut, emits BOTH clips simultaneously (outgoing A at 1.0,
+    // incoming B blended on top with u in [0..1]) so it NEVER dips through black!
     auto find_active_video_clips = [&](double t) -> std::vector<ActiveVideoLayer> {
         std::vector<ActiveVideoLayer> layers;
         for (auto it = project.tracks.rbegin(); it != project.tracks.rend(); ++it) {
             if (it->type != splice::core::TrackType::Video || it->muted) {
                 continue;
             }
-            for (const auto& c : it->clips) {
-                if (c.enabled && c.contains_time(t)) {
-                    layers.push_back({&(*it), &c});
-                    break;
+            const size_t n = it->clips.size();
+            for (size_t ci = 0; ci < n; ++ci) {
+                const auto& c = it->clips[ci];
+                if (!c.enabled || !c.contains_time(t)) continue;
+
+                const double local_t = t - c.timeline_start;
+                const double dur = std::max(1e-4, c.duration());
+                const double rem = dur - local_t;
+                bool emitted_dissolve = false;
+
+                // Outgoing half of a Cross Dissolve cut: [cut - d_out, cut)
+                if (c.transition_out == splice::core::TransitionKind::CrossDissolve &&
+                    c.transition_out_dur > 1e-4 && rem < c.transition_out_dur) {
+                    const splice::core::Clip* next_c = nullptr;
+                    for (const auto& nc : it->clips) {
+                        if (nc.enabled && nc.id != c.id &&
+                            std::abs(nc.timeline_start - c.timeline_end()) <= 0.15) {
+                            next_c = &nc;
+                            break;
+                        }
+                    }
+                    if (next_c) {
+                        const double d_out = c.transition_out_dur;
+                        const double d_in = (next_c->transition_in == splice::core::TransitionKind::CrossDissolve &&
+                                             next_c->transition_in_dur > 1e-4)
+                                                ? next_c->transition_in_dur
+                                                : 0.0;
+                        const double total_d = std::max(1e-4, d_out + d_in);
+                        const float u_lin = std::clamp(static_cast<float>((d_out - rem) / total_d), 0.0f, 1.0f);
+                        const float u = u_lin * u_lin * (3.0f - 2.0f * u_lin); // smooth S-curve dissolve
+                        const double next_spd = std::max(1e-4, static_cast<double>(std::abs(next_c->speed)));
+                        const double partner_t = std::max(0.0, next_c->in_point - rem * next_spd);
+                        layers.push_back({&(*it), &c, -1.0, 1.0f, true});
+                        layers.push_back({&(*it), next_c, partner_t, u, true});
+                        emitted_dissolve = true;
+                    }
                 }
+
+                // Incoming half of a Cross Dissolve cut: [cut, cut + d_in)
+                if (!emitted_dissolve &&
+                    c.transition_in == splice::core::TransitionKind::CrossDissolve &&
+                    c.transition_in_dur > 1e-4 && local_t < c.transition_in_dur) {
+                    const splice::core::Clip* prev_c = nullptr;
+                    for (const auto& pc : it->clips) {
+                        if (pc.enabled && pc.id != c.id &&
+                            std::abs(pc.timeline_end() - c.timeline_start) <= 0.15) {
+                            prev_c = &pc;
+                            break;
+                        }
+                    }
+                    if (prev_c) {
+                        const double d_in = c.transition_in_dur;
+                        const double d_out = (prev_c->transition_out == splice::core::TransitionKind::CrossDissolve &&
+                                              prev_c->transition_out_dur > 1e-4)
+                                                 ? prev_c->transition_out_dur
+                                                 : 0.0;
+                        const double total_d = std::max(1e-4, d_out + d_in);
+                        const float u_lin = std::clamp(static_cast<float>((d_out + local_t) / total_d), 0.0f, 1.0f);
+                        const float u = u_lin * u_lin * (3.0f - 2.0f * u_lin); // smooth S-curve dissolve
+                        const double prev_spd = std::max(1e-4, static_cast<double>(std::abs(prev_c->speed)));
+                        double partner_t = prev_c->out_point + local_t * prev_spd;
+                        if (const auto* pm = project.find_media(prev_c->media_id); pm && pm->duration > 0.1) {
+                            partner_t = std::min(partner_t, std::max(0.0, pm->duration - 0.05));
+                        }
+                        layers.push_back({&(*it), prev_c, partner_t, 1.0f, true});
+                        layers.push_back({&(*it), &c, -1.0, u, true});
+                        emitted_dissolve = true;
+                    }
+                }
+
+                if (!emitted_dissolve) {
+                    layers.push_back({&(*it), &c, -1.0, -1.0f, false});
+                }
+                break;
             }
         }
         return layers;
@@ -1272,8 +1346,17 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                 if (!media) continue;
 
                 const bool is_still = splice::core::is_still_image_path(media->path);
-                const double src_t = is_still ? 0.0 : layer.clip->source_time_at(local_t);
-                const splice::core::TrackId tid_key = layer.track->id;
+                const double src_t = is_still
+                                         ? 0.0
+                                         : (layer.override_src_time >= 0.0
+                                                ? layer.override_src_time
+                                                : layer.clip->source_time_at(local_t));
+                // Key CrossDissolve layers by clip->id (with high-bit tag) so Clip A and Clip B
+                // each keep their OWN decoder & GPU buffer smoothly across the midpoint cut
+                // without swapping or jumping at t == cut_t!
+                const splice::core::TrackId tid_key = layer.is_dissolve_layer
+                                                          ? (layer.clip->id | (1ULL << 63))
+                                                          : layer.track->id;
                 auto& lgpu = layer_gpu_cache[tid_key];
                 bool decoded_new = false;
 
@@ -1282,7 +1365,7 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                         active_layer_gpu = sg;
                         got_frame = true;
                     }
-                } else if (use_async_base && li == 0 && !settings.decode_on_main_thread) {
+                } else if (use_async_base && li == 0 && !layer.is_dissolve_layer && !settings.decode_on_main_thread) {
                     // Reuse the background async_decoder for the base video layer so entering/leaving
                     // Text, Image, or FX overlays never re-opens a decoder or blocks the UI thread!
                     const double frame_tol = 1.0 / std::max(1.0, project.fps);
@@ -1484,23 +1567,34 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                 }
             }
 
-            // Transition multiplier (CrossDissolve / DipToBlack / DipToWhite)
+            // Transition multiplier:
+            // - CrossDissolve at a cut is already blended simultaneously via layer.transition_opacity!
+            // - DipToBlack fades opacity to 0 over pure black.
+            // - DipToWhite keeps opacity at 1.0 and ramps contrast -> 0, brightness -> +0.5 (100% pure white!).
             float trans_mul = 1.0f;
-            if (layer.clip->transition_in != splice::core::TransitionKind::None &&
-                layer.clip->transition_in_dur > 1e-4 && local_t < layer.clip->transition_in_dur) {
-                const float p = std::clamp(static_cast<float>(local_t / layer.clip->transition_in_dur), 0.0f, 1.0f);
-                trans_mul = std::min(trans_mul, p);
-                if (layer.clip->transition_in == splice::core::TransitionKind::DipToWhite) {
-                    ltc.brightness += (1.0f - p) * 0.9f;
+            if (layer.transition_opacity >= 0.0f) {
+                trans_mul = layer.transition_opacity;
+            } else {
+                if (layer.clip->transition_in != splice::core::TransitionKind::None &&
+                    layer.clip->transition_in_dur > 1e-4 && local_t < layer.clip->transition_in_dur) {
+                    const float p = std::clamp(static_cast<float>(local_t / layer.clip->transition_in_dur), 0.0f, 1.0f);
+                    if (layer.clip->transition_in == splice::core::TransitionKind::DipToWhite) {
+                        ltc.contrast *= p;
+                        ltc.brightness = ltc.brightness * p + (1.0f - p) * 0.5f;
+                    } else {
+                        trans_mul = std::min(trans_mul, p);
+                    }
                 }
-            }
-            const double rem = dur - local_t;
-            if (layer.clip->transition_out != splice::core::TransitionKind::None &&
-                layer.clip->transition_out_dur > 1e-4 && rem < layer.clip->transition_out_dur) {
-                const float p = std::clamp(static_cast<float>(rem / layer.clip->transition_out_dur), 0.0f, 1.0f);
-                trans_mul = std::min(trans_mul, p);
-                if (layer.clip->transition_out == splice::core::TransitionKind::DipToWhite) {
-                    ltc.brightness += (1.0f - p) * 0.9f;
+                const double rem = dur - local_t;
+                if (layer.clip->transition_out != splice::core::TransitionKind::None &&
+                    layer.clip->transition_out_dur > 1e-4 && rem < layer.clip->transition_out_dur) {
+                    const float p = std::clamp(static_cast<float>(rem / layer.clip->transition_out_dur), 0.0f, 1.0f);
+                    if (layer.clip->transition_out == splice::core::TransitionKind::DipToWhite) {
+                        ltc.contrast *= p;
+                        ltc.brightness = ltc.brightness * p + (1.0f - p) * 0.5f;
+                    } else {
+                        trans_mul = std::min(trans_mul, p);
+                    }
                 }
             }
             ltc.blur_strength = layer.clip->effects.blur_strength.empty()
@@ -2226,9 +2320,36 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                     // Always evaluate active clip's OWN transform/color/FX/fades so properties
                     // edited on another selected clip (e.g. a Text layer) NEVER leak onto this clip!
                     const double local_t = tl_state.playhead - active->timeline_start;
+                    const double clip_dur = std::max(1e-4, active->duration());
                     const auto ev = active->effects.evaluate(local_t);
+                    float trans_mul = 1.0f;
+                    float trans_contrast_mul = 1.0f;
+                    float trans_bright_p = 1.0f;
+                    if (active->transition_in != splice::core::TransitionKind::None &&
+                        active->transition_in_dur > 1e-4 && local_t < active->transition_in_dur) {
+                        const float p = std::clamp(static_cast<float>(local_t / active->transition_in_dur), 0.0f, 1.0f);
+                        if (active->transition_in == splice::core::TransitionKind::DipToWhite) {
+                            trans_contrast_mul = std::min(trans_contrast_mul, p);
+                            trans_bright_p = std::min(trans_bright_p, p);
+                        } else {
+                            trans_mul = std::min(trans_mul, p);
+                        }
+                    }
+                    const double rem = clip_dur - local_t;
+                    if (active->transition_out != splice::core::TransitionKind::None &&
+                        active->transition_out_dur > 1e-4 && rem < active->transition_out_dur) {
+                        const float p = std::clamp(static_cast<float>(rem / active->transition_out_dur), 0.0f, 1.0f);
+                        if (active->transition_out == splice::core::TransitionKind::DipToWhite) {
+                            trans_contrast_mul = std::min(trans_contrast_mul, p);
+                            trans_bright_p = std::min(trans_bright_p, p);
+                        } else {
+                            trans_mul = std::min(trans_mul, p);
+                        }
+                    }
                     const float new_rot = ev.rotation_deg;
-                    const float new_op = ev.opacity * active->fade_multiplier(local_t);
+                    const float new_op = ev.opacity * active->fade_multiplier(local_t) * trans_mul;
+                    const float new_br = ev.brightness * trans_bright_p + (1.0f - trans_bright_p) * 0.5f;
+                    const float new_ct = ev.contrast * trans_contrast_mul;
                     const float ev_blur = active->effects.blur_strength.empty()
                                               ? active->blur_strength
                                               : ev.blur_strength;
@@ -2269,8 +2390,8 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                         (std::abs(tc.scale_x - ev.scale_x) > 1e-4f) ||
                         (std::abs(tc.scale_y - ev.scale_y) > 1e-4f) ||
                         (std::abs(rotation_deg - new_rot) > 1e-4f) ||
-                        (std::abs(tc.brightness - ev.brightness) > 1e-4f) ||
-                        (std::abs(tc.contrast - ev.contrast) > 1e-4f) ||
+                        (std::abs(tc.brightness - new_br) > 1e-4f) ||
+                        (std::abs(tc.contrast - new_ct) > 1e-4f) ||
                         (std::abs(tc.saturation - ev.saturation) > 1e-4f) ||
                         (std::abs(tc.blur_strength - ev_blur) > 1e-4f) ||
                         (std::abs(tc.vignette_strength - ev_vig) > 1e-4f) ||
@@ -2293,8 +2414,8 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                     tc.scale_x = ev.scale_x;
                     tc.scale_y = ev.scale_y;
                     rotation_deg = new_rot;
-                    tc.brightness = ev.brightness;
-                    tc.contrast = ev.contrast;
+                    tc.brightness = new_br;
+                    tc.contrast = new_ct;
                     tc.saturation = ev.saturation;
                     tc.blur_strength = ev_blur;
                     tc.vignette_strength = ev_vig;
