@@ -24,6 +24,12 @@ struct AppSettings {
     int export_container_idx = 0;         // 0 = MP4, 1 = MKV, 2 = MOV (QuickTime)
     float master_volume = 1.0f;
     float ui_scale = 1.0f; // Global editor UI scale (0.75..2.0, default 1.0)
+    bool show_tooltips = true; // Global hover tooltip toggle
+    // Lazy LRU NV12 frame cache & export queue budget
+    int cache_limit_mode = 0;        // 0 = Auto (% of system VRAM budget), 1 = Manual (GiB)
+    float cache_vram_percent = 50.0f; // 10..100% (default 50%)
+    float cache_manual_gib = 2.5f;   // 0.25 .. total detected VRAM GiB
+    int export_queue_frames = 32;    // 4..256 queued NV12 frames for background export worker
     int win_x = -1;
     int win_y = -1;
     int win_w = 1440;

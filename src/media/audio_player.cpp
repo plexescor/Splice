@@ -24,6 +24,8 @@ struct MixerSlot {
     std::string path;
     int stream_index = -1;
     float gain = 1.0f;
+    float speed = 1.0f;
+    double src_pos_frac = 0.0;
 
     AVFormatContext* fmt = nullptr;
     AVCodecContext* ctx = nullptr;
@@ -46,6 +48,7 @@ struct MixerSlot {
         audio_idx = -1;
         pcm.clear();
         pcm_read_pos = 0;
+        src_pos_frac = 0.0;
         eof = false;
     }
 
@@ -112,6 +115,7 @@ struct MixerSlot {
         avcodec_flush_buffers(ctx);
         pcm.clear();
         pcm_read_pos = 0;
+        src_pos_frac = 0.0;
         eof = false;
     }
 
@@ -289,12 +293,14 @@ void AudioPlayer::mix_loop() {
                     slot->track_id = f.track_id;
                     slot->clip_id = f.clip_id;
                     slot->gain = f.gain;
+                    slot->speed = std::max(0.05f, f.speed);
                     if (slot->open(f.path, f.stream_index, f.source_time, kOutSampleRate, kOutChannels)) {
                         slots[f.track_id] = std::move(slot);
                         needs_flush = true;
                     }
                 } else {
                     it->second->gain = f.gain;
+                    it->second->speed = std::max(0.05f, f.speed);
                     const bool clip_changed = (it->second->clip_id != f.clip_id);
                     if (do_seek || clip_changed) {
                         it->second->clip_id = f.clip_id;
@@ -326,14 +332,46 @@ void AudioPlayer::mix_loop() {
         const float master = volume_.load();
 
         for (auto& [id, slot] : slots) {
-            slot->ensure_samples(chunk_floats, kOutSampleRate, kOutChannels);
-            const size_t avail = slot->pcm.size() - slot->pcm_read_pos;
-            const size_t n = std::min(chunk_floats, avail);
             const float g = slot->gain * master;
-            for (size_t i = 0; i < n; ++i) {
-                mix_buf[i] += slot->pcm[slot->pcm_read_pos + i] * g;
+            const double sp = std::max(0.05, static_cast<double>(slot->speed));
+            if (std::abs(sp - 1.0) <= 1e-3) {
+                slot->ensure_samples(chunk_floats, kOutSampleRate, kOutChannels);
+                const size_t avail = slot->pcm.size() - slot->pcm_read_pos;
+                const size_t n = std::min(chunk_floats, avail);
+                for (size_t i = 0; i < n; ++i) {
+                    mix_buf[i] += slot->pcm[slot->pcm_read_pos + i] * g;
+                }
+                slot->pcm_read_pos += n;
+                slot->src_pos_frac = 0.0;
+            } else {
+                const size_t out_frames = chunk_floats / static_cast<size_t>(kOutChannels);
+                const size_t needed_in_frames = static_cast<size_t>(std::ceil(static_cast<double>(out_frames) * sp)) + 4;
+                slot->ensure_samples(needed_in_frames * static_cast<size_t>(kOutChannels), kOutSampleRate, kOutChannels);
+                const size_t avail_frames = (slot->pcm.size() - slot->pcm_read_pos) / static_cast<size_t>(kOutChannels);
+                if (avail_frames < 2) continue;
+
+                double fpos = slot->src_pos_frac;
+                for (size_t fi = 0; fi < out_frames; ++fi) {
+                    const size_t i0 = static_cast<size_t>(fpos);
+                    if (i0 + 1 >= avail_frames) {
+                        fpos = static_cast<double>(avail_frames > 0 ? avail_frames - 1 : 0);
+                        break;
+                    }
+                    const float frac = static_cast<float>(fpos - static_cast<double>(i0));
+                    const size_t b0 = slot->pcm_read_pos + i0 * static_cast<size_t>(kOutChannels);
+                    const size_t b1 = b0 + static_cast<size_t>(kOutChannels);
+                    const size_t out_b = fi * static_cast<size_t>(kOutChannels);
+                    for (int ch = 0; ch < kOutChannels; ++ch) {
+                        const float s0 = slot->pcm[b0 + static_cast<size_t>(ch)];
+                        const float s1 = slot->pcm[b1 + static_cast<size_t>(ch)];
+                        mix_buf[out_b + static_cast<size_t>(ch)] += (s0 + (s1 - s0) * frac) * g;
+                    }
+                    fpos += sp;
+                }
+                const size_t consumed_frames = std::min(avail_frames, static_cast<size_t>(fpos));
+                slot->pcm_read_pos += consumed_frames * static_cast<size_t>(kOutChannels);
+                slot->src_pos_frac = fpos - static_cast<double>(consumed_frames);
             }
-            slot->pcm_read_pos += n;
         }
 
         for (float& s : mix_buf) {

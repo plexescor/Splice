@@ -1,5 +1,6 @@
 #include "ui/timeline_panel.hpp"
 #include "ui/effects_panel.hpp"
+#include "ui/precision_widgets.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -783,20 +784,28 @@ void draw_timeline_panel(core::Project& project,
     if (ImGui::SmallButton(btn_label(play_lbl, "playback.toggle").c_str())) {
         state.playing = !state.playing;
     }
+    hover_tooltip("Play or pause timeline playback (Space)");
     ImGui::SameLine(0.0f, 8.0f);
     ImGui::Text("%s", format_timecode(state.playhead).c_str());
+    hover_tooltip("Current playhead timecode (MM:SS.mmm)");
     ImGui::SameLine(0.0f, 10.0f);
     if (ImGui::SmallButton(btn_label("Split", "edit.split").c_str())) action_split(project, commands, state);
+    hover_tooltip("Split selected clip (or clip under playhead) at the playhead (S)");
     ImGui::SameLine();
     if (ImGui::SmallButton(btn_label("Trim L", "edit.ripple_trim_left").c_str())) action_ripple_trim_left(project, commands, state);
+    hover_tooltip("Ripple trim left from previous cut to playhead (Q)");
     ImGui::SameLine();
     if (ImGui::SmallButton(btn_label("Trim R", "edit.ripple_trim_right").c_str())) action_ripple_trim_right(project, commands, state);
+    hover_tooltip("Ripple trim right from playhead to next cut (E)");
     ImGui::SameLine();
     if (ImGui::SmallButton(btn_label("Del", "edit.delete").c_str())) action_delete(project, commands, state, false);
+    hover_tooltip("Delete selected clip(s) leaving a gap (Backspace)");
     ImGui::SameLine();
     if (ImGui::SmallButton(btn_label("Ripple Del", "edit.ripple_delete").c_str())) action_delete(project, commands, state, true);
+    hover_tooltip("Ripple delete selected clip(s) and close the gap (Delete)");
     ImGui::SameLine();
     if (ImGui::SmallButton(btn_label("Link", "edit.toggle_link").c_str())) action_toggle_link(project, commands, state);
+    hover_tooltip("Link multiple selected clips or unlink a linked group (L)");
     ImGui::SameLine(0.0f, 12.0f);
     const char* ins_lbl = (state.insert_mode == core::EditInsertMode::Insert) ? "Mode: INSERT" : "Mode: OVERWRITE";
     if (ImGui::SmallButton(ins_lbl)) {
@@ -804,6 +813,7 @@ void draw_timeline_panel(core::Project& project,
                                 ? core::EditInsertMode::Overwrite
                                 : core::EditInsertMode::Insert;
     }
+    hover_tooltip("Toggle INSERT (push clips right) vs OVERWRITE edit mode (I)");
     ImGui::SameLine();
     const char* scope_lbl = (state.ripple_scope == core::RippleScope::AllSyncedTracks) ? "Ripple: ALL" : "Ripple: TRACK";
     if (ImGui::SmallButton(scope_lbl)) {
@@ -811,16 +821,17 @@ void draw_timeline_panel(core::Project& project,
                                  ? core::RippleScope::CurrentTrack
                                  : core::RippleScope::AllSyncedTracks;
     }
+    hover_tooltip("Toggle ripple edits across ALL sync-locked tracks vs current TRACK only (R)");
     ImGui::SameLine();
     if (ImGui::SmallButton(state.snap_enabled ? "Snap (N): ON" : "Snap (N): OFF")) {
         state.snap_enabled = !state.snap_enabled;
     }
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Toggle playhead & clip snapping (N)");
+    hover_tooltip("Toggle playhead & clip snapping to cuts and keyframes (N)");
     ImGui::SameLine();
     if (ImGui::SmallButton(state.audio_skim_enabled ? "Skim (A): ON" : "Skim (A): OFF")) {
         state.audio_skim_enabled = !state.audio_skim_enabled;
     }
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Audio skimming while scrubbing the timeline (A)");
+    hover_tooltip("Toggle audio skimming (short audio preview) while scrubbing (A)");
     ImGui::SameLine(0.0f, 10.0f);
     if (ImGui::SmallButton("+V")) {
         auto before = project.tracks;
@@ -831,7 +842,7 @@ void draw_timeline_panel(core::Project& project,
             std::make_unique<core::ProjectSnapshotCommand>("Add Video Track", before, project.tracks),
             project);
     }
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Add Video Track");
+    hover_tooltip("Add a new Video track on top");
     ImGui::SameLine(0.0f, 2.0f);
     if (ImGui::SmallButton("+A")) {
         auto before = project.tracks;
@@ -842,20 +853,24 @@ void draw_timeline_panel(core::Project& project,
             std::make_unique<core::ProjectSnapshotCommand>("Add Audio Track", before, project.tracks),
             project);
     }
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Add Audio Track");
+    hover_tooltip("Add a new Audio track at the bottom");
     ImGui::SameLine(0.0f, 10.0f);
     if (ImGui::SmallButton("Undo")) commands.undo(project);
+    hover_tooltip("Undo last action (Ctrl+Z)");
     ImGui::SameLine();
     if (ImGui::SmallButton("Redo")) commands.redo(project);
+    hover_tooltip("Redo last undone action (Ctrl+Shift+Z / Ctrl+Y)");
     ImGui::SameLine(0.0f, 10.0f);
     ImGui::SetNextItemWidth(110.0f);
     ImGui::SliderFloat("##zoom", &state.pixels_per_second, 12.0f, 240.0f, "%.1f px/s");
+    hover_tooltip("Timeline horizontal zoom (Hold Alt/Ctrl + Scroll wheel for uncapped zoom at playhead)");
     if (std::abs(state.pixels_per_second - 60.0f) > 0.5f) {
         ImGui::SameLine(0.0f, 4.0f);
         if (ImGui::SmallButton("Reset Zoom")) {
             state.pixels_per_second = 60.0f;
             state.scroll_x = std::max(0.0f, static_cast<float>(state.playhead * state.pixels_per_second) - 180.0f);
         }
+        hover_tooltip("Reset timeline zoom to default 60 px/s");
     }
 
     ImGui::Separator();
@@ -1734,7 +1749,7 @@ void draw_timeline_panel(core::Project& project,
                     if (tr.locked) continue;
                     for (auto& c : tr.clips) {
                         if (targets.count(c.id) > 0) {
-                            c.speed = sp;
+                            c.set_speed_and_rescale(sp);
                             if (rev) c.reversed = !c.reversed;
                         }
                     }

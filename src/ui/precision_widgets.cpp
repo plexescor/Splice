@@ -10,6 +10,8 @@ namespace splice::ui {
 
 namespace {
 
+bool g_tooltips_enabled = true;
+
 struct EditState {
     bool typing = false;
     bool typing_just_started = false;
@@ -37,6 +39,14 @@ std::string visible_label_text(const char* label) {
 }
 
 } // namespace
+
+void set_tooltips_enabled(bool enabled) noexcept {
+    g_tooltips_enabled = enabled;
+}
+
+bool tooltips_enabled() noexcept {
+    return g_tooltips_enabled;
+}
 
 PrecisionSliderResult precision_slider_float(const char* label,
                                              float* value,
@@ -71,6 +81,9 @@ PrecisionSliderResult precision_slider_float(const char* label,
             st.typing = false;
         }
         st.typing_just_started = false;
+        if (g_tooltips_enabled && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+            ImGui::SetTooltip("Type any value and press Enter (Esc to cancel)");
+        }
         return res;
     }
 
@@ -98,6 +111,9 @@ PrecisionSliderResult precision_slider_float(const char* label,
         st.typing_just_started = true;
         st.was_dragging = false;
         res.drag_started = true;
+        if (g_tooltips_enabled && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+            ImGui::SetTooltip("Type any value and press Enter (Esc to cancel)");
+        }
         return res;
     }
 
@@ -134,7 +150,7 @@ PrecisionSliderResult precision_slider_float(const char* label,
             // Precision mode: strictly 0.1x relative delta from the actual value.
             const float fine_delta = (dx / track_w) * base_span * 0.10f;
             *value = prev_val + fine_delta;
-            ImGui::SetTooltip("Precision mode (Shift): 0.1x speed");
+            if (g_tooltips_enabled) ImGui::SetTooltip("Precision mode (Shift): 0.1x speed");
         } else {
             // Normal drag: direct mapping along the slider track.
             const float t = std::clamp((io.MousePos.x - track_min_x) / track_w, 0.0f, 1.0f);
@@ -179,6 +195,10 @@ PrecisionSliderResult precision_slider_float(const char* label,
         dl->AddText(ImVec2(cur.x, pos.y + (frame_h - label_size.y) * 0.5f),
                     ImGui::GetColorU32(ImGuiCol_Text), text_label.c_str());
         ImGui::Dummy(ImVec2(label_size.x, frame_h));
+    }
+
+    if (g_tooltips_enabled && hovered && !active && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+        ImGui::SetTooltip("Drag to adjust  •  Hold Shift for 0.1x precision  •  Double-click to type any value");
     }
 
     return res;

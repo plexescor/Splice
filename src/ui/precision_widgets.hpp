@@ -10,6 +10,15 @@ struct PrecisionSliderResult {
     bool drag_ended = false;   // user finished dragging or committed typed input (commit undo!)
 };
 
+// Global tooltip control (toggled in Settings -> Appearance)
+void set_tooltips_enabled(bool enabled) noexcept;
+[[nodiscard]] bool tooltips_enabled() noexcept;
+inline void hover_tooltip(const char* text) {
+    if (tooltips_enabled() && text && *text && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+        ImGui::SetTooltip("%s", text);
+    }
+}
+
 // DaVinci/Blender-style float slider:
 //   - Normal drag: standard slider across [v_min, v_max]
 //   - Hold Shift while dragging: 10x slower precision sliding

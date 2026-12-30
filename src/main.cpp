@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <list>
 #include <mutex>
 #include <print>
 #include <queue>
@@ -42,6 +43,7 @@ extern "C" {
 #include "ui/graph_editor.hpp"
 #include "ui/imgui_layer.hpp"
 #include "ui/keybindings.hpp"
+#include "ui/precision_widgets.hpp"
 #include "ui/properties_panel.hpp"
 #include "ui/svg_icons.hpp"
 #include "ui/sysinfo_panel.hpp"
@@ -253,6 +255,11 @@ int run_splice_app(const std::string& media_path, int max_frames) {
     // Persistent application settings (splice_settings.cfg) — loaded early to restore window state.
     splice::core::AppSettings settings;
     splice::core::load_settings(settings);
+    splice::ui::set_tooltips_enabled(settings.show_tooltips);
+
+    // Ensure Wayland/XDG desktop shells match this window's app_id to splice.desktop & its icon
+    SDL_SetAppMetadata("Splice", "0.1.0", "splice");
+    SDL_SetAppMetadataProperty(SDL_PROP_APP_METADATA_TYPE_STRING, "application");
 
     splice::gfx::VulkanContext vk;
     if (!vk.initialize("Splice — Video Editor",
@@ -458,6 +465,7 @@ int run_splice_app(const std::string& media_path, int max_frames) {
     double last_scrub_target_sec = -1.0;
     bool was_scrubbing = false;
     splice::gfx::GpuFrame src_frame;
+    const splice::gfx::GpuFrame* cached_preview_override = nullptr;
     splice::gfx::GpuFrame retired_src_frames[2];
     // Double-buffered preview targets per frame-in-flight slot so frame N+1
     // can NEVER overwrite the VkImage that frame N's ImGui::Image() is sampling.
@@ -475,6 +483,89 @@ int run_splice_app(const std::string& media_path, int max_frames) {
         splice::gfx::GpuFrame gpu;
     };
     std::unordered_map<splice::core::ClipId, CachedGenFrame> gen_gpu_cache;
+
+    // Lazy LRU VRAM-backed NV12 Frame Cache (stored directly as VMA GpuFrame objects
+    // on the Vulkan GPU heap so usage shows under GPU Memory/VRAM, NOT CPU heap RAM!).
+    struct CachedNv12Frame {
+        std::string key;
+        double pts_sec = 0.0;
+        size_t alloc_bytes = 0;
+        splice::gfx::GpuFrame gpu;
+    };
+    struct Nv12LruCache {
+        std::list<CachedNv12Frame> lru;
+        std::unordered_map<std::string, std::list<CachedNv12Frame>::iterator> map;
+        size_t used_bytes = 0;
+
+        static std::string make_key(const std::string& path, double pts_sec, double fps) {
+            const int64_t fidx = static_cast<int64_t>(std::llround(std::max(0.0, pts_sec) * std::max(1.0, fps)));
+            return path + "#" + std::to_string(fidx);
+        }
+
+        const CachedNv12Frame* get(const std::string& key) {
+            auto it = map.find(key);
+            if (it == map.end()) return nullptr;
+            lru.splice(lru.begin(), lru, it->second);
+            return &(*it->second);
+        }
+
+        void put_from_sw_frame(splice::gfx::VulkanContext& vctx,
+                               const std::string& key,
+                               const AVFrame* sw,
+                               double pts_sec,
+                               size_t max_bytes) {
+            if (!sw || max_bytes == 0 || sw->format != AV_PIX_FMT_NV12 || sw->width <= 0 || sw->height <= 0) {
+                return;
+            }
+            const size_t approx_total = static_cast<size_t>(sw->width) * static_cast<size_t>(sw->height) * 3 / 2;
+            if (approx_total == 0 || approx_total > max_bytes) return;
+
+            if (auto it = map.find(key); it != map.end()) {
+                used_bytes -= it->second->alloc_bytes;
+                lru.erase(it->second);
+                map.erase(it);
+            }
+            while (!lru.empty() && used_bytes + approx_total > max_bytes) {
+                used_bytes -= lru.back().alloc_bytes;
+                map.erase(lru.back().key);
+                lru.pop_back();
+            }
+            CachedNv12Frame entry{};
+            entry.key = key;
+            entry.pts_sec = pts_sec;
+            VkResult vr = VK_SUCCESS;
+            std::string uerr;
+            if (!entry.gpu.upload_cpu_frame_linear_mapped(vctx, sw, pts_sec, &vr, &uerr)) {
+                return;
+            }
+            entry.alloc_bytes = std::max(approx_total, static_cast<size_t>(entry.gpu.approx_bytes()));
+            used_bytes += entry.alloc_bytes;
+            lru.push_front(std::move(entry));
+            map[key] = lru.begin();
+        }
+
+        void clear() {
+            lru.clear();
+            map.clear();
+            used_bytes = 0;
+        }
+    };
+    Nv12LruCache frame_cache;
+
+    auto query_total_vram_bytes = [&]() -> uint64_t {
+        const auto snap = vk.query_memory_budget();
+        return snap.total_budget_bytes > 0 ? snap.total_budget_bytes : (512ULL * 1024ULL * 1024ULL);
+    };
+    auto compute_cache_budget_bytes = [&]() -> size_t {
+        const uint64_t total = query_total_vram_bytes();
+        if (settings.cache_limit_mode == 0) {
+            const double frac = std::clamp(static_cast<double>(settings.cache_vram_percent) / 100.0, 0.10, 1.0);
+            return static_cast<size_t>(static_cast<double>(total) * frac);
+        }
+        const double total_gib = static_cast<double>(total) / (1024.0 * 1024.0 * 1024.0);
+        const double clamped_gib = std::clamp(static_cast<double>(settings.cache_manual_gib), 0.10, total_gib);
+        return static_cast<size_t>(clamped_gib * 1024.0 * 1024.0 * 1024.0);
+    };
     ImTextureID preview_tex_ring[2] = {ImTextureID_Invalid, ImTextureID_Invalid};
     ImTextureID preview_tex = ImTextureID_Invalid;
     uint32_t last_preview_slot = 0;
@@ -494,11 +585,19 @@ int run_splice_app(const std::string& media_path, int max_frames) {
             if (av_hwframe_transfer_data(sw_transfer_av, raw, 0) == 0) {
                 VkResult vr = VK_SUCCESS;
                 ok = next.upload_cpu_frame_linear_mapped(vk, sw_transfer_av, pts_sec, &vr, &err);
+                if (ok && !active_video_path.empty()) {
+                    const std::string ckey = Nv12LruCache::make_key(active_video_path, pts_sec, project.fps);
+                    frame_cache.put_from_sw_frame(vk, ckey, sw_transfer_av, pts_sec, compute_cache_budget_bytes());
+                }
             }
             av_frame_unref(sw_transfer_av);
         } else {
             VkResult vr = VK_SUCCESS;
             ok = next.upload_cpu_frame_linear_mapped(vk, raw, pts_sec, &vr, &err);
+            if (ok && !active_video_path.empty() && raw->format == AV_PIX_FMT_NV12) {
+                const std::string ckey = Nv12LruCache::make_key(active_video_path, pts_sec, project.fps);
+                frame_cache.put_from_sw_frame(vk, ckey, raw, pts_sec, compute_cache_budget_bytes());
+            }
         }
         if (!ok) {
             return false;
@@ -538,6 +637,7 @@ int run_splice_app(const std::string& media_path, int max_frames) {
 
         retired_src_frames[vk.current_frame_index()] = std::move(src_frame);
         src_frame = std::move(next);
+        cached_preview_override = nullptr;
         last_decoded_src_time = pts_sec;
         return true;
     };
@@ -745,6 +845,8 @@ int run_splice_app(const std::string& media_path, int max_frames) {
         layer_last_path.clear();
         layer_gpu_cache.clear();
         gen_gpu_cache.clear();
+        cached_preview_override = nullptr;
+        frame_cache.clear();
         src_frame.destroy();
         loaded_media_label = "(no media loaded)";
         last_decoded_src_time = -1.0;
@@ -1366,8 +1468,9 @@ int run_splice_app(const std::string& media_path, int max_frames) {
 
         while (export_job.current_frame < export_job.total_frames) {
             {
+                const size_t max_q = static_cast<size_t>(std::clamp(settings.export_queue_frames, 4, 256));
                 std::lock_guard<std::mutex> lk(export_job.q_mtx);
-                if (export_job.queue.size() >= ExportJob::kMaxQueued) {
+                if (export_job.queue.size() >= max_q) {
                     break; // let VCN worker drain while UI paints progress smoothly
                 }
             }
@@ -1615,7 +1718,9 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                             if (const auto* am = project.find_media(c.media_id)) {
                                 const double asrc_t = c.source_time_at(tl_state.playhead - c.timeline_start);
                                 const float fade_g = c.fade_multiplier(tl_state.playhead - c.timeline_start);
-                                feeds.push_back({track.id, c.id, am->path, c.audio_stream_index, asrc_t, track.volume * fade_g});
+                                feeds.push_back({track.id, c.id, am->path, c.audio_stream_index,
+                                                 asrc_t, track.volume * fade_g,
+                                                 static_cast<float>(eff_sp)});
                             }
                         }
                         break;
@@ -1743,17 +1848,37 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                             last_scrub_seek_ns = now_ticks;
                             await_scrub_frame = true;
                         } else if (scrub_released) {
-                            async_decoder.request_seek(src_t, true);
+                            const std::string ckey = Nv12LruCache::make_key(vmedia->path, src_t, project.fps);
+                            if (const auto* cf = frame_cache.get(ckey); cf && cf->gpu.is_valid()) {
+                                // True zero-copy GPU cache hit!
+                                cached_preview_override = &cf->gpu;
+                                last_decoded_src_time = cf->pts_sec;
+                                dirty = true;
+                                await_scrub_frame = false;
+                            } else {
+                                async_decoder.request_seek(src_t, true);
+                                await_scrub_frame = true;
+                            }
                             last_async_clip_id = active->id;
                             last_scrub_target_sec = src_t;
                             last_scrub_seek_ns = now_ticks;
-                            await_scrub_frame = true;
-                        } else if (tl_state.playhead_scrubbed && scrub_target_moved && scrub_throttle_ok) {
-                            async_decoder.request_seek(src_t, false);
-                            last_async_clip_id = active->id;
-                            last_scrub_target_sec = src_t;
-                            last_scrub_seek_ns = now_ticks;
-                            await_scrub_frame = true;
+                        } else if (tl_state.playhead_scrubbed && scrub_target_moved) {
+                            const std::string ckey = Nv12LruCache::make_key(vmedia->path, src_t, project.fps);
+                            if (const auto* cf = frame_cache.get(ckey); cf && cf->gpu.is_valid()) {
+                                // True zero-copy GPU cache hit!
+                                cached_preview_override = &cf->gpu;
+                                last_decoded_src_time = cf->pts_sec;
+                                dirty = true;
+                                last_async_clip_id = active->id;
+                                last_scrub_target_sec = src_t;
+                                await_scrub_frame = false;
+                            } else if (scrub_throttle_ok) {
+                                async_decoder.request_seek(src_t, false);
+                                last_async_clip_id = active->id;
+                                last_scrub_target_sec = src_t;
+                                last_scrub_seek_ns = now_ticks;
+                                await_scrub_frame = true;
+                            }
                         } else if (tl_state.playing && !await_scrub_frame && std::abs(drift_check) > 0.25) {
                             async_decoder.request_seek(src_t, true);
                             last_decoded_src_time = -1.0;
@@ -2627,12 +2752,19 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                     apply_ui_scale(settings.ui_scale);
                     changed = true;
                 }
+                splice::ui::hover_tooltip("Scale the entire editor interface (fonts, buttons, spacing, panels)");
                 ImGui::SameLine();
                 if (ImGui::SmallButton("Reset 1.0x")) {
                     settings.ui_scale = 1.0f;
                     apply_ui_scale(settings.ui_scale);
                     changed = true;
                 }
+                splice::ui::hover_tooltip("Reset Global UI Scale to 1.0x");
+                if (ImGui::Checkbox("Show hover tooltips", &settings.show_tooltips)) {
+                    splice::ui::set_tooltips_enabled(settings.show_tooltips);
+                    changed = true;
+                }
+                splice::ui::hover_tooltip("Enable or disable hover tooltips across buttons, sliders, and panels");
                 ImGui::SeparatorText("Playback");
                 if (ImGui::Checkbox("Decode on main thread", &settings.decode_on_main_thread)) {
                     async_decoder.close();
@@ -2642,23 +2774,50 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                     last_scrub_target_sec = -1.0;
                     changed = true;
                 }
-                if (ImGui::IsItemHovered()) {
-                    ImGui::SetTooltip("If you experience jitters during playback, turn this option on.");
+                splice::ui::hover_tooltip("If you experience jitters during playback, turn this option on.");
+                ImGui::SeparatorText("Memory & Cache");
+                const uint64_t total_vram_b = query_total_vram_bytes();
+                const float total_vram_gib = std::max(0.25f, static_cast<float>(total_vram_b) / (1024.0f * 1024.0f * 1024.0f));
+                const char* cache_modes[] = {"Auto (% of VRAM)", "Manual (GiB)"};
+                changed |= ImGui::Combo("Cache Limit Mode", &settings.cache_limit_mode, cache_modes, 2);
+                splice::ui::hover_tooltip("Choose whether the frame cache limit is a % of system GPU budget or a fixed GiB value");
+                if (settings.cache_limit_mode == 0) {
+                    changed |= splice::ui::precision_slider_float(
+                        "VRAM Cache %", &settings.cache_vram_percent, 10.0f, 100.0f, "%.0f%%").changed;
+                    splice::ui::hover_tooltip("Percentage of detected system GPU/VRAM budget reserved lazily for cached frames");
+                } else {
+                    settings.cache_manual_gib = std::clamp(settings.cache_manual_gib, 0.10f, total_vram_gib);
+                    changed |= splice::ui::precision_slider_float(
+                        "Max Cache (GiB)", &settings.cache_manual_gib, 0.10f, total_vram_gib, "%.2f GiB").changed;
+                    splice::ui::hover_tooltip("Manual lazy LRU NV12 frame cache cap (max = detected system GPU budget)");
                 }
+                changed |= ImGui::SliderInt("Export Queue Frames", &settings.export_queue_frames, 4, 256, "%d frames");
+                splice::ui::hover_tooltip("Number of rendered NV12 frames buffered ahead of the background VCN export encoder");
+                if (ImGui::SmallButton("Clear Frame Cache")) {
+                    cached_preview_override = nullptr;
+                    frame_cache.clear();
+                }
+                splice::ui::hover_tooltip("Immediately free all cached decoded NV12 frames");
+
                 ImGui::SeparatorText("Audio");
                 changed |= ImGui::Checkbox("Mix all unmuted audio tracks into one AAC track on export",
                                            &settings.mix_all_audio_tracks);
+                splice::ui::hover_tooltip("Mixes all unmuted (or soloed) audio tracks into a single stereo AAC stream on export");
                 if (ImGui::SliderFloat("Master Volume", &master_volume, 0.0f, 1.5f, "%.2f")) {
                     settings.master_volume = master_volume;
                     changed = true;
                 }
+                splice::ui::hover_tooltip("Master playback and export audio gain multiplier (1.00 = 0 dB)");
                 ImGui::SeparatorText("Default Export");
                 const char* codecs[] = {"H.264", "H.265 / HEVC"};
                 changed |= ImGui::Combo("Codec", &settings.export_codec_idx, codecs, 2);
+                splice::ui::hover_tooltip("Default video codec selected in the Export Video dialog");
                 changed |= ImGui::Checkbox("Prefer VAAPI Hardware Encode", &settings.export_prefer_vaapi);
+                splice::ui::hover_tooltip("Use AMD VCN hardware encoding via VAAPI when available (falls back to CPU otherwise)");
                 if (changed || ImGui::Button("Save Settings")) {
                     splice::core::save_settings(settings);
                 }
+                splice::ui::hover_tooltip("Persist current settings to splice_settings.cfg");
                 ImGui::TextDisabled("Saved to splice_settings.cfg");
             }
             ImGui::End();
@@ -2843,7 +3002,10 @@ int run_splice_app(const std::string& media_path, int max_frames) {
         }
 
         if (show_sysinfo) {
-            splice::ui::draw_sysinfo_panel(vk, project, export_dir_buf, &show_sysinfo);
+            splice::ui::draw_sysinfo_panel(vk, project, export_dir_buf, &show_sysinfo,
+                                           frame_cache.used_bytes,
+                                           compute_cache_budget_bytes(),
+                                           frame_cache.lru.size());
         }
         } // end editor (not start screen)
 
@@ -2854,8 +3016,12 @@ int run_splice_app(const std::string& media_path, int max_frames) {
             },
             need_pipelined_preview
                 ? std::function<void(VkCommandBuffer)>([&](VkCommandBuffer cmd) {
+                      const splice::gfx::GpuFrame& active_preview_src =
+                          (cached_preview_override && cached_preview_override->is_valid())
+                              ? *cached_preview_override
+                              : src_frame;
                       compute.record_preview_pass(cmd, preview_slot,
-                                                  src_frame,
+                                                  active_preview_src,
                                                   transformed_ring[preview_slot],
                                                   base,
                                                   composited_ring[preview_slot],
@@ -2906,6 +3072,8 @@ int run_splice_app(const std::string& media_path, int max_frames) {
     layer_decoders.clear();
     layer_gpu_cache.clear();
     gen_gpu_cache.clear();
+    cached_preview_override = nullptr;
+    frame_cache.clear();
     thumbs.shutdown();
     icons.shutdown();
     for (int s = 0; s < 2; ++s) {

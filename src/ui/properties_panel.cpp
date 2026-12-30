@@ -471,35 +471,62 @@ PropertiesPanelResult draw_properties_panel(core::Project& project,
 
         ImGui::SeparatorText("Speed & Retiming");
         const bool is_frozen = (std::abs(clip.speed) <= 1e-4f);
+        auto apply_speed_to_group = [&](float new_sp, bool clear_rev = false) {
+            // Rescale clip (and any transitively linked siblings) so timeline length matches speed!
+            std::vector<core::ClipId> frontier = {clip.id};
+            std::vector<core::ClipId> group = {clip.id};
+            auto in_group = [&](core::ClipId id) {
+                for (auto g : group) if (g == id) return true;
+                return false;
+            };
+            while (!frontier.empty()) {
+                const core::ClipId cur = frontier.back();
+                frontier.pop_back();
+                for (const auto& tr : project.tracks) {
+                    for (const auto& gc : tr.clips) {
+                        if (gc.id == cur && gc.linked_clip.has_value() && !in_group(*gc.linked_clip)) {
+                            group.push_back(*gc.linked_clip);
+                            frontier.push_back(*gc.linked_clip);
+                        } else if (gc.linked_clip.has_value() && *gc.linked_clip == cur && !in_group(gc.id)) {
+                            group.push_back(gc.id);
+                            frontier.push_back(gc.id);
+                        }
+                    }
+                }
+            }
+            for (const auto gid : group) {
+                if (auto gl = project.find_clip(gid); gl.clip) {
+                    gl.clip->set_speed_and_rescale(new_sp);
+                    if (clear_rev) gl.clip->reversed = false;
+                }
+            }
+            res.params_changed = true;
+        };
+
         float sp_edit = clip.speed;
         const auto sp_res = precision_slider_float(
             "Speed", &sp_edit, -100.0f, 500.0f,
             is_frozen ? "Freeze (0x)" : "%.2fx");
         if (sp_res.changed) {
-            clip.speed = sp_edit;
-            res.params_changed = true;
+            apply_speed_to_group(sp_edit);
         }
-        if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("Hold Shift for 0.1x precision • Double-click to enter any custom speed");
-        }
-        if (ImGui::SmallButton("-1x")) { clip.speed = -1.0f; clip.reversed = false; res.params_changed = true; }
+        if (ImGui::SmallButton("-1x")) apply_speed_to_group(-1.0f, true);
         ImGui::SameLine();
-        if (ImGui::SmallButton("0x")) { clip.speed = 0.0f; res.params_changed = true; }
+        if (ImGui::SmallButton("0x")) apply_speed_to_group(0.0f);
         ImGui::SameLine();
-        if (ImGui::SmallButton("0.5x")) { clip.speed = 0.5f; res.params_changed = true; }
+        if (ImGui::SmallButton("0.5x")) apply_speed_to_group(0.5f);
         ImGui::SameLine();
-        if (ImGui::SmallButton("1x")) { clip.speed = 1.0f; clip.reversed = false; res.params_changed = true; }
+        if (ImGui::SmallButton("1x")) apply_speed_to_group(1.0f, true);
         ImGui::SameLine();
-        if (ImGui::SmallButton("2x")) { clip.speed = 2.0f; res.params_changed = true; }
+        if (ImGui::SmallButton("2x")) apply_speed_to_group(2.0f);
         ImGui::SameLine();
-        if (ImGui::SmallButton("4x")) { clip.speed = 4.0f; res.params_changed = true; }
+        if (ImGui::SmallButton("4x")) apply_speed_to_group(4.0f);
         if (ImGui::Checkbox("Reverse", &clip.reversed)) {
             res.params_changed = true;
         }
         ImGui::SameLine();
         if (ImGui::SmallButton(is_frozen ? "Unfreeze" : "Freeze Frame")) {
-            clip.speed = is_frozen ? 1.0f : 0.0f;
-            res.params_changed = true;
+            apply_speed_to_group(is_frozen ? 1.0f : 0.0f);
         }
 
         ImGui::Dummy(ImVec2(0.0f, 6.0f));

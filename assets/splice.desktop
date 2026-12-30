@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Splice
+Comment=Native Linux-first Vulkan video editor for integrated GPUs
+Exec=/home/plexescor/Projects/Splice/build/splice
+Icon=splice
+Terminal=false
+Categories=AudioVideo;Video;AudioVideoEditing;
+StartupWMClass=splice
+StartupNotify=true

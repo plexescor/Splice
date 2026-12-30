@@ -1,4 +1,5 @@
 #include "ui/sysinfo_panel.hpp"
+#include "ui/precision_widgets.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -379,7 +380,10 @@ void draw_disk_bar(const char* label, const std::string& path) {
 void draw_sysinfo_panel(const gfx::VulkanContext& vk,
                         const core::Project& project,
                         const std::string& export_dir,
-                        bool* p_open) {
+                        bool* p_open,
+                        size_t cache_used_bytes,
+                        size_t cache_budget_bytes,
+                        size_t cache_frame_count) {
     if (p_open && !*p_open) {
         return;
     }
@@ -391,10 +395,19 @@ void draw_sysinfo_panel(const gfx::VulkanContext& vk,
     static SysSample sample;
     load_static_info(sample);
     const double now = static_cast<double>(SDL_GetTicksNS()) / 1e9;
-    if (now - sample.last_poll_sec >= 0.5) {
+    if (now - sample.last_poll_sec >= 0.1) {
         poll_dynamic_info(sample, now);
         sample.last_poll_sec = now;
     }
+
+    // Smooth bar fill fractions every frame (60 Hz) so all bars glide linearly at the same rate
+    const float lerp_k = std::clamp(ImGui::GetIO().DeltaTime * 10.0f, 0.0f, 1.0f);
+    auto smooth_bar = [&](float& state_val, float target) -> float {
+        state_val += (target - state_val) * lerp_k;
+        return std::clamp(state_val, 0.0f, 1.0f);
+    };
+    static float s_cpu = 0.0f, s_gpu = 0.0f, s_vcn = 0.0f, s_dec = 0.0f, s_enc = 0.0f;
+    static float s_ram = 0.0f, s_vram = 0.0f, s_cache = 0.0f;
 
     const auto budget = vk.query_memory_budget();
     const uint64_t ram_used = (sample.mem_total > sample.mem_avail)
@@ -417,7 +430,8 @@ void draw_sysinfo_panel(const gfx::VulkanContext& vk,
     ImGui::Text("CPU: %s (%d threads)", sample.cpu_model.c_str(), sample.cpu_threads);
     char cpu_ov[48]{};
     std::snprintf(cpu_ov, sizeof(cpu_ov), "%.1f%%", sample.cpu_usage_pct);
-    ImGui::ProgressBar(sample.cpu_usage_pct / 100.0f, ImVec2(-1.0f, 18.0f), cpu_ov);
+    ImGui::ProgressBar(smooth_bar(s_cpu, sample.cpu_usage_pct / 100.0f), ImVec2(-1.0f, 18.0f), cpu_ov);
+    hover_tooltip("Total system CPU utilization across all logical threads");
 
     ImGui::Text("GPU: %s", vk.device_name().c_str());
     if (sample.gpu_temp_c >= 0 || sample.gpu_sclk_mhz > 0.0 || sample.gpu_power_w > 0.0) {
@@ -433,8 +447,9 @@ void draw_sysinfo_panel(const gfx::VulkanContext& vk,
         } else {
             std::snprintf(gpu_ov, sizeof(gpu_ov), "GPU %d%%", sample.gpu_busy_pct);
         }
-        ImGui::ProgressBar(std::clamp(sample.gpu_busy_pct / 100.0f, 0.0f, 1.0f),
+        ImGui::ProgressBar(smooth_bar(s_gpu, std::clamp(sample.gpu_busy_pct / 100.0f, 0.0f, 1.0f)),
                            ImVec2(-1.0f, 18.0f), gpu_ov);
+        hover_tooltip("GPU shader/compute utilization (GFX = UI rendering, Compute = video effects & compositing)");
     } else {
         ImGui::TextDisabled("GPU Usage: unavailable from sysfs");
     }
@@ -454,17 +469,18 @@ void draw_sysinfo_panel(const gfx::VulkanContext& vk,
             std::snprintf(vcn_ov, sizeof(vcn_ov), "Splice Dec %.1f%% / Enc %.1f%%",
                           sample.proc_dec_pct, sample.proc_enc_pct);
         }
-        ImGui::ProgressBar(std::clamp(enc_dec_val, 0.0f, 1.0f), ImVec2(-1.0f, 18.0f), vcn_ov);
+        ImGui::ProgressBar(smooth_bar(s_vcn, std::clamp(enc_dec_val, 0.0f, 1.0f)), ImVec2(-1.0f, 18.0f), vcn_ov);
+        hover_tooltip("Fixed-function AMD VCN hardware video decode & encode block utilization");
 
         if (sample.has_proc_dec_enc) {
             char dec_ov[48]{}, enc_ov[48]{};
             std::snprintf(dec_ov, sizeof(dec_ov), "Splice Decode %.1f%%", sample.proc_dec_pct);
             std::snprintf(enc_ov, sizeof(enc_ov), "Splice Encode %.1f%%", sample.proc_enc_pct);
             const float half = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
-            ImGui::ProgressBar(std::clamp(sample.proc_dec_pct / 100.0f, 0.0f, 1.0f),
+            ImGui::ProgressBar(smooth_bar(s_dec, std::clamp(sample.proc_dec_pct / 100.0f, 0.0f, 1.0f)),
                                ImVec2(half, 16.0f), dec_ov);
             ImGui::SameLine();
-            ImGui::ProgressBar(std::clamp(sample.proc_enc_pct / 100.0f, 0.0f, 1.0f),
+            ImGui::ProgressBar(smooth_bar(s_enc, std::clamp(sample.proc_enc_pct / 100.0f, 0.0f, 1.0f)),
                                ImVec2(half, 16.0f), enc_ov);
         }
     } else {
@@ -481,7 +497,8 @@ void draw_sysinfo_panel(const gfx::VulkanContext& vk,
     std::snprintf(ram_ov, sizeof(ram_ov), "%s / %s (%.1f%%)",
                   fmt_bytes(ram_used).c_str(), fmt_bytes(sample.mem_total).c_str(),
                   ram_frac * 100.0f);
-    ImGui::ProgressBar(ram_frac, ImVec2(-1.0f, 18.0f), ram_ov);
+    ImGui::ProgressBar(smooth_bar(s_ram, ram_frac), ImVec2(-1.0f, 18.0f), ram_ov);
+    hover_tooltip("Total system RAM usage (on integrated GPUs, RAM and VRAM share physical memory)");
 
     ImGui::Text("GPU Memory / VRAM (Splice + driver heaps)");
     char vram_ov[96]{};
@@ -489,7 +506,22 @@ void draw_sysinfo_panel(const gfx::VulkanContext& vk,
                   fmt_bytes(budget.total_usage_bytes).c_str(),
                   fmt_bytes(budget.total_budget_bytes).c_str(),
                   fmt_bytes(budget.total_size_bytes).c_str());
-    ImGui::ProgressBar(std::clamp(vram_frac, 0.0f, 1.0f), ImVec2(-1.0f, 18.0f), vram_ov);
+    ImGui::ProgressBar(smooth_bar(s_vram, std::clamp(vram_frac, 0.0f, 1.0f)), ImVec2(-1.0f, 18.0f), vram_ov);
+    hover_tooltip("Vulkan GPU memory usage vs live driver heap budget (VK_EXT_memory_budget)");
+
+    ImGui::Text("Frame Cache (NV12 LRU: %zu frames)", cache_frame_count);
+    const float cache_frac = (cache_budget_bytes > 0)
+                                 ? std::clamp(static_cast<float>(cache_used_bytes) /
+                                                  static_cast<float>(cache_budget_bytes),
+                                              0.0f, 1.0f)
+                                 : 0.0f;
+    char cache_ov[96]{};
+    std::snprintf(cache_ov, sizeof(cache_ov), "%s / %s (%.1f%%)",
+                  fmt_bytes(cache_used_bytes).c_str(),
+                  fmt_bytes(cache_budget_bytes).c_str(),
+                  cache_frac * 100.0f);
+    ImGui::ProgressBar(smooth_bar(s_cache, cache_frac), ImVec2(-1.0f, 18.0f), cache_ov);
+    hover_tooltip("Lazy LRU cache of decoded NV12 frames for instant scrubbing & replay (configurable in Settings)");
 
     draw_disk_bar("Disk (Export Dir)", export_dir.empty() ? "." : export_dir);
 

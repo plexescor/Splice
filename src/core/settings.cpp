@@ -46,6 +46,16 @@ bool load_settings(AppSettings& out, const std::string& path) {
                 out.master_volume = std::clamp(std::stof(val), 0.0f, 2.0f);
             } else if (key == "ui_scale") {
                 out.ui_scale = std::clamp(std::stof(val), 0.75f, 2.0f);
+            } else if (key == "show_tooltips") {
+                out.show_tooltips = (val != "0" && val != "false");
+            } else if (key == "cache_limit_mode") {
+                out.cache_limit_mode = std::clamp(std::stoi(val), 0, 1);
+            } else if (key == "cache_vram_percent") {
+                out.cache_vram_percent = std::clamp(std::stof(val), 10.0f, 100.0f);
+            } else if (key == "cache_manual_gib") {
+                out.cache_manual_gib = std::max(0.1f, std::stof(val));
+            } else if (key == "export_queue_frames") {
+                out.export_queue_frames = std::clamp(std::stoi(val), 4, 256);
             } else if (key == "win_x") {
                 out.win_x = std::stoi(val);
             } else if (key == "win_y") {
@@ -105,6 +115,11 @@ bool save_settings(const AppSettings& s, const std::string& path) {
     out << "export_container_idx=" << s.export_container_idx << '\n';
     out << "master_volume=" << s.master_volume << '\n';
     out << "ui_scale=" << s.ui_scale << '\n';
+    out << "show_tooltips=" << (s.show_tooltips ? 1 : 0) << '\n';
+    out << "cache_limit_mode=" << s.cache_limit_mode << '\n';
+    out << "cache_vram_percent=" << s.cache_vram_percent << '\n';
+    out << "cache_manual_gib=" << s.cache_manual_gib << '\n';
+    out << "export_queue_frames=" << s.export_queue_frames << '\n';
     out << "win_x=" << s.win_x << '\n';
     out << "win_y=" << s.win_y << '\n';
     out << "win_w=" << s.win_w << '\n';

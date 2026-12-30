@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <string>
 
 #include "core/timeline.hpp"
@@ -13,6 +14,9 @@ namespace splice::ui {
 void draw_sysinfo_panel(const gfx::VulkanContext& vk,
                         const core::Project& project,
                         const std::string& export_dir,
-                        bool* p_open);
+                        bool* p_open,
+                        size_t cache_used_bytes = 0,
+                        size_t cache_budget_bytes = 0,
+                        size_t cache_frame_count = 0);
 
 } // namespace splice::ui

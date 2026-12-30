@@ -198,6 +198,16 @@ struct Clip {
         }
         return in_point + clamped * eff_speed;
     }
+    void set_speed_and_rescale(float new_speed) noexcept {
+        const float old_abs = (speed < 0.0f) ? -speed : speed;
+        const float new_abs = (new_speed < 0.0f) ? -new_speed : new_speed;
+        const double old_dur = duration();
+        if (old_abs > 1e-4f && new_abs > 1e-4f && old_dur > 1e-4) {
+            const double new_dur = old_dur * (static_cast<double>(old_abs) / static_cast<double>(new_abs));
+            out_point = in_point + (new_dur < 0.10 ? 0.10 : new_dur);
+        }
+        speed = new_speed;
+    }
     [[nodiscard]] float fade_multiplier(double local_t) const noexcept {
         const double dur = duration();
         if (dur <= 1e-6) return 1.0f;

@@ -25,6 +25,7 @@ struct ActiveAudioFeed {
     int stream_index = -1;
     double source_time = 0.0;
     float gain = 1.0f;
+    float speed = 1.0f;
 };
 
 // Multi-track real-time audio mixer decoding ALL active unmuted timeline audio
