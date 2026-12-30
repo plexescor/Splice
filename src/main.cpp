@@ -1,5 +1,7 @@
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -7,6 +9,7 @@
 #include <print>
 #include <queue>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -348,10 +351,21 @@ int run_splice_app(const std::string& media_path, int max_frames) {
     ImVec2 prev_preview_mouse_pos(-1.0f, -1.0f);
     bool show_export_dialog = false;
 
-    // Non-blocking ExportJob state (encodes 1 frame per UI tick -> zero UI freeze!)
+    // Background-threaded ExportJob with 3-slot NV12/RGBA ring buffer so GPU
+    // decode/compute overlaps continuously with VCN encode + MP4 muxing!
+    struct PendingExportFrame {
+        int frame_idx = 0;
+        bool is_nv12 = false;
+        std::vector<uint8_t> y_buf;
+        int y_pitch = 0;
+        std::vector<uint8_t> uv_buf;
+        int uv_pitch = 0;
+        std::vector<uint8_t> rgba_buf;
+    };
     struct ExportJob {
         bool active = false;
         int current_frame = 0;
+        std::atomic<int> encoded_frames{0};
         int total_frames = 0;
         int fps = 60;
         int width = 0;
@@ -366,6 +380,33 @@ int run_splice_app(const std::string& media_path, int max_frames) {
         uint64_t last_sample_ns = 0;
         int last_sample_frame = 0;
         double current_fps = 0.0;
+
+        // Producer (main thread Vulkan GPU) -> Consumer (background VCN encode thread)
+        std::mutex q_mtx;
+        std::condition_variable q_cv;
+        std::queue<PendingExportFrame> queue;
+        bool input_done = false;
+        bool cancel = false;
+        std::atomic<bool> worker_done{false};
+        std::thread worker;
+        enum { kMaxQueued = 3 };
+
+        void cancel_and_join() {
+            {
+                std::lock_guard<std::mutex> lk(q_mtx);
+                cancel = true;
+                input_done = true;
+            }
+            q_cv.notify_all();
+            if (worker.joinable()) {
+                worker.join();
+            }
+            std::queue<PendingExportFrame> empty;
+            queue.swap(empty);
+            encoder.close();
+            active = false;
+            worker_done.store(false);
+        }
     };
     ExportJob export_job;
     std::string export_status;
@@ -424,10 +465,11 @@ int run_splice_app(const std::string& media_path, int max_frames) {
     splice::gfx::RenderTarget transformed, base, comp_ping, composited;
     splice::gfx::RenderTarget export_nv12_y, export_nv12_uv;
     splice::media::AsyncVideoDecoder async_decoder;
-    std::unordered_map<std::string, splice::media::MediaDecoder> layer_decoders;
-    std::unordered_map<std::string, double> layer_last_pts;
-    std::unordered_map<std::string, splice::core::ClipId> layer_last_clip_id;
-    std::unordered_map<std::string, splice::gfx::GpuFrame> layer_gpu_cache;
+    std::unordered_map<splice::core::TrackId, splice::media::MediaDecoder> layer_decoders;
+    std::unordered_map<splice::core::TrackId, double> layer_last_pts;
+    std::unordered_map<splice::core::TrackId, splice::core::ClipId> layer_last_clip_id;
+    std::unordered_map<splice::core::TrackId, std::string> layer_last_path;
+    std::unordered_map<splice::core::TrackId, splice::gfx::GpuFrame> layer_gpu_cache;
     struct CachedGenFrame {
         std::string sig;
         splice::gfx::GpuFrame gpu;
@@ -700,6 +742,7 @@ int run_splice_app(const std::string& media_path, int max_frames) {
         layer_decoders.clear();
         layer_last_pts.clear();
         layer_last_clip_id.clear();
+        layer_last_path.clear();
         layer_gpu_cache.clear();
         gen_gpu_cache.clear();
         src_frame.destroy();
@@ -918,12 +961,15 @@ int run_splice_app(const std::string& media_path, int max_frames) {
     // Composites ALL active video layers bottom-to-top with each clip's keyframes,
     // fade multiplier, and track blend mode + opacity into `composited`.
     auto compose_video_stack = [&](double t, bool force_seek, bool exact_seek,
-                                   bool use_async_base = false) -> bool {
+                                   bool use_async_base = false,
+                                   bool finish_for_sample = false) -> bool {
         const auto layers = find_active_video_clips(t);
         if (layers.empty()) {
             return false;
         }
 
+        std::vector<splice::gfx::ComputePipeline::LayerPass> gpu_passes;
+        gpu_passes.reserve(layers.size());
         bool any_drawn = false;
         const size_t n = layers.size();
         for (size_t li = 0; li < n; ++li) {
@@ -935,8 +981,7 @@ int run_splice_app(const std::string& media_path, int max_frames) {
             bool got_frame = false;
 
             if (layer.clip->is_adjustment_layer()) {
-                // Adjustment Layer: apply Blur / Vignette / Color FX directly onto the
-                // already-composited frame below it, blended by layer opacity & fades.
+                // Adjustment Layer: queued as a null-src pass inside the batched command buffer!
                 if (!any_drawn || !composited.is_valid()) {
                     continue;
                 }
@@ -949,22 +994,11 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                 ltc.vignette_strength = layer.clip->vignette_strength;
                 ltc.vignette_radius = layer.clip->vignette_radius;
 
-                const float eff_opacity = ev.opacity * layer.clip->fade_multiplier(local_t) * layer.track->opacity;
-                const uint32_t eff_blend = static_cast<uint32_t>(layer.track->blend_mode);
+                splice::gfx::CompositeParams lcp{};
+                lcp.opacity = ev.opacity * layer.clip->fade_multiplier(local_t) * layer.track->opacity;
+                lcp.blend_mode = static_cast<uint32_t>(layer.track->blend_mode);
 
-                const splice::gfx::RenderTarget& cur_base = ((li % 2 == 1) ? comp_ping : composited);
-                const splice::gfx::RenderTarget& cur_dst = (li == n - 1) ? composited : ((li % 2 == 0) ? comp_ping : composited);
-
-                if (eff_blend == 0u && eff_opacity >= 0.999f) {
-                    // Fast path: full-opacity Normal FX layer -> 1 GPU pass instead of 2!
-                    compute.run_adjust_layer(cur_base, cur_dst, ltc, &err);
-                } else {
-                    splice::gfx::CompositeParams lcp{};
-                    lcp.opacity = eff_opacity;
-                    lcp.blend_mode = eff_blend;
-                    compute.run_adjust_layer(cur_base, transformed, ltc, &err);
-                    compute.run_composite(cur_base, transformed, cur_dst, lcp, &err);
-                }
+                gpu_passes.push_back({nullptr, ltc, lcp});
                 any_drawn = true;
                 continue;
             } else if (layer.clip->is_generator()) {
@@ -1023,22 +1057,25 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                 const double src_t = splice::core::is_still_image_path(media->path)
                                          ? 0.0
                                          : layer.clip->source_time_at(local_t);
-                auto& lgpu = layer_gpu_cache[media->path];
+                const splice::core::TrackId tid_key = layer.track->id;
+                auto& lgpu = layer_gpu_cache[tid_key];
                 bool decoded_new = false;
 
                 if (use_async_base && li == 0 && !settings.decode_on_main_thread) {
                     // Reuse the background async_decoder for the base video layer so entering/leaving
                     // Text or FX overlays never re-opens a decoder or blocks the UI thread on decode!
                     const bool need_open = (!async_decoder.is_open() || async_decoder.path() != media->path);
-                    const bool clip_changed = (layer_last_clip_id[media->path] != layer.clip->id);
+                    const bool clip_changed = (layer_last_clip_id[tid_key] != layer.clip->id);
                     if (need_open) {
                         async_decoder.open(media->path, true);
                         async_decoder.request_seek(src_t, true);
                         active_video_path = media->path;
-                        layer_last_clip_id[media->path] = layer.clip->id;
+                        layer_last_clip_id[tid_key] = layer.clip->id;
+                        layer_last_path[tid_key] = media->path;
                     } else if (force_seek || clip_changed) {
                         async_decoder.request_seek(src_t, exact_seek);
-                        layer_last_clip_id[media->path] = layer.clip->id;
+                        layer_last_clip_id[tid_key] = layer.clip->id;
+                        layer_last_path[tid_key] = media->path;
                     }
                     splice::media::DecodedFrameInfo info{};
                     const double frame_tol = 1.0 / std::max(1.0, project.fps);
@@ -1058,23 +1095,26 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                             decoded_new = lgpu.upload_cpu_frame_linear_mapped(vk, scratch_av, info.pts_seconds, &vr, &err);
                         }
                         av_frame_unref(scratch_av);
-                        layer_last_pts[media->path] = info.pts_seconds;
+                        layer_last_pts[tid_key] = info.pts_seconds;
                     }
                 } else {
-                    // Use per-source decoder & persistent GPU frame buffer (avoids per-frame VMA alloc/free)
-                    auto& ldec = layer_decoders[media->path];
-                    if (!ldec.is_open()) {
+                    // Per-track decoder & persistent GPU frame buffer (avoids collisions when two
+                    // stacked tracks reference the exact same media file!).
+                    auto& ldec = layer_decoders[tid_key];
+                    if (!ldec.is_open() || layer_last_path[tid_key] != media->path) {
+                        ldec.close();
                         if (!ldec.open(media->path, true)) continue;
-                        layer_last_pts[media->path] = -1.0;
-                        layer_last_clip_id[media->path] = 0;
+                        layer_last_pts[tid_key] = -1.0;
+                        layer_last_clip_id[tid_key] = 0;
+                        layer_last_path[tid_key] = media->path;
                     }
-                    const double prev_pts = layer_last_pts[media->path];
+                    const double prev_pts = layer_last_pts[tid_key];
                     const double delta = src_t - prev_pts;
-                    const bool same_clip = (layer_last_clip_id[media->path] == layer.clip->id);
+                    const bool same_clip = (layer_last_clip_id[tid_key] == layer.clip->id);
                     const bool seq_ok = !force_seek && same_clip && prev_pts >= 0.0 && delta >= 0.0 && delta < 0.35;
                     if (!seq_ok) {
                         ldec.seek_seconds(src_t, exact_seek, nullptr);
-                        layer_last_clip_id[media->path] = layer.clip->id;
+                        layer_last_clip_id[tid_key] = layer.clip->id;
                     }
                     splice::media::DecodedFrameInfo info{};
                     if (ldec.decode_next_video_frame(scratch_av, &info, false)) {
@@ -1090,7 +1130,7 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                             decoded_new = lgpu.upload_cpu_frame_linear_mapped(vk, scratch_av, info.pts_seconds, &vr, &err);
                         }
                         av_frame_unref(scratch_av);
-                        layer_last_pts[media->path] = info.pts_seconds;
+                        layer_last_pts[tid_key] = info.pts_seconds;
                     }
                 }
                 got_frame = decoded_new || lgpu.is_valid();
@@ -1174,13 +1214,14 @@ int run_splice_app(const std::string& media_path, int max_frames) {
             lcp.opacity = ev.opacity * layer.clip->fade_multiplier(local_t) * trans_mul * layer.track->opacity;
             lcp.blend_mode = static_cast<uint32_t>(layer.track->blend_mode);
 
-            const splice::gfx::RenderTarget& cur_base = !any_drawn ? base : ((li % 2 == 1) ? comp_ping : composited);
-            const splice::gfx::RenderTarget& cur_dst = (li == n - 1) ? composited : ((li % 2 == 0) ? comp_ping : composited);
-            compute.run_transform_color(layer_gpu, transformed, ltc, &err);
-            compute.run_composite(cur_base, transformed, cur_dst, lcp, &err);
+            gpu_passes.push_back({&layer_gpu, ltc, lcp});
             any_drawn = true;
         }
-        return any_drawn;
+        if (gpu_passes.empty()) {
+            return false;
+        }
+        return compute.run_layer_stack(
+            gpu_passes, transformed, base, comp_ping, composited, finish_for_sample, &err);
     };
 
     auto find_active_audio_clip = [&](double t) -> const splice::core::Clip* {
@@ -1250,6 +1291,8 @@ int run_splice_app(const std::string& media_path, int max_frames) {
         cfg.cqp_level = settings.export_cqp_level;
         cfg.audio_bitrate = static_cast<int64_t>(settings.export_audio_bitrate_kbps) * 1000;
 
+        export_job.cancel_and_join();
+
         if (!export_job.encoder.open(cfg)) {
             export_status = "Export failed: " + export_job.encoder.last_error();
             return;
@@ -1260,6 +1303,7 @@ int run_splice_app(const std::string& media_path, int max_frames) {
 
         export_job.active = true;
         export_job.current_frame = 0;
+        export_job.encoded_frames.store(0);
         export_job.total_frames = total_frames;
         export_job.fps = efps;
         export_job.width = ew;
@@ -1272,27 +1316,70 @@ int run_splice_app(const std::string& media_path, int max_frames) {
         export_job.last_sample_ns = export_job.start_time_ns;
         export_job.last_sample_frame = 0;
         export_job.current_fps = 0.0;
+        export_job.input_done = false;
+        export_job.cancel = false;
+        export_job.worker_done.store(false);
+        export_job.worker = std::thread([&export_job]() {
+            while (true) {
+                PendingExportFrame pf{};
+                {
+                    std::unique_lock<std::mutex> lk(export_job.q_mtx);
+                    export_job.q_cv.wait(lk, [&]() {
+                        return export_job.cancel || !export_job.queue.empty() || export_job.input_done;
+                    });
+                    if (export_job.cancel) {
+                        break;
+                    }
+                    if (export_job.queue.empty()) {
+                        if (export_job.input_done) break;
+                        continue;
+                    }
+                    pf = std::move(export_job.queue.front());
+                    export_job.queue.pop();
+                }
+                export_job.q_cv.notify_all();
+
+                if (pf.is_nv12) {
+                    export_job.encoder.encode_nv12_frame(
+                        pf.y_buf.data(), pf.y_pitch,
+                        pf.uv_buf.data(), pf.uv_pitch,
+                        pf.frame_idx);
+                } else {
+                    export_job.encoder.encode_rgba_frame(
+                        pf.rgba_buf.data(), export_job.width * 4, pf.frame_idx);
+                }
+                export_job.encoded_frames.fetch_add(1, std::memory_order_relaxed);
+            }
+            export_job.worker_done.store(true, std::memory_order_release);
+        });
         export_status = "Exporting via " + export_job.encoder_name + "...";
     };
 
     auto step_export_job = [&]() {
         if (!export_job.active) return;
 
-        // Time-budgeted batch loop: encode frames back-to-back for up to ~80 ms per UI tick
-        // instead of 1 frame per V-sync! This breaks free of the 60 Hz display cap and keeps
-        // the GPU/VCN encode/decode pipeline saturated while keeping the UI & Cancel button responsive.
+        // Time-budgeted producer loop: renders & converts frames to NV12 on the GPU
+        // and hands them off to the background VCN encode thread via a 3-slot ring!
         const uint64_t batch_start_ns = SDL_GetTicksNS();
-        constexpr uint64_t kBatchBudgetNs = 80'000'000ULL;
+        constexpr uint64_t kBatchBudgetNs = 65'000'000ULL;
         bool rendered_any = false;
 
         while (export_job.current_frame < export_job.total_frames) {
+            {
+                std::lock_guard<std::mutex> lk(export_job.q_mtx);
+                if (export_job.queue.size() >= ExportJob::kMaxQueued) {
+                    break; // let VCN worker drain while UI paints progress smoothly
+                }
+            }
             const int i = export_job.current_frame;
             const double t = static_cast<double>(i) / export_job.fps;
-            if (!compose_video_stack(t, i == 0, true)) {
+            if (!compose_video_stack(t, i == 0, true, false, false)) {
                 composited.clear_cpu(0, 0, 0, 255);
             }
             if (composited.is_valid()) {
-                bool encoded_nv12 = false;
+                PendingExportFrame pf{};
+                pf.frame_idx = i;
+                bool queued_nv12 = false;
                 if (export_job.encode_path == splice::media::EncodePath::Vaapi &&
                     compute.has_nv12_pipeline() &&
                     export_nv12_y.is_valid() && export_nv12_uv.is_valid()) {
@@ -1302,16 +1389,25 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                         int y_pitch = 0, uv_pitch = 0;
                         if (export_nv12_y.mapped_plane(y_ptr, y_pitch) &&
                             export_nv12_uv.mapped_plane(uv_ptr, uv_pitch)) {
-                            encoded_nv12 = export_job.encoder.encode_nv12_frame(
-                                y_ptr, y_pitch, uv_ptr, uv_pitch, i);
+                            const size_t y_bytes = static_cast<size_t>(y_pitch) * export_nv12_y.height();
+                            const size_t uv_bytes = static_cast<size_t>(uv_pitch) * export_nv12_uv.height();
+                            pf.is_nv12 = true;
+                            pf.y_pitch = y_pitch;
+                            pf.uv_pitch = uv_pitch;
+                            pf.y_buf.assign(y_ptr, y_ptr + y_bytes);
+                            pf.uv_buf.assign(uv_ptr, uv_ptr + uv_bytes);
+                            queued_nv12 = true;
                         }
                     }
                 }
-                if (!encoded_nv12) {
-                    composited.readback_rgba(export_job.rgba_buf, &err);
-                    export_job.encoder.encode_rgba_frame(
-                        export_job.rgba_buf.data(), export_job.width * 4, i);
+                if (!queued_nv12) {
+                    composited.readback_rgba(pf.rgba_buf, &err);
                 }
+                {
+                    std::lock_guard<std::mutex> lk(export_job.q_mtx);
+                    export_job.queue.push(std::move(pf));
+                }
+                export_job.q_cv.notify_one();
                 rendered_any = true;
             }
             ++export_job.current_frame;
@@ -1324,19 +1420,32 @@ int run_splice_app(const std::string& media_path, int max_frames) {
             compute.transition_for_sample(composited);
         }
 
+        const int done_frames = export_job.encoded_frames.load(std::memory_order_relaxed);
         const uint64_t now_exp = SDL_GetTicksNS();
         const double sample_dt = static_cast<double>(now_exp - export_job.last_sample_ns) * 1e-9;
         if (sample_dt >= 0.25) {
-            const int df = export_job.current_frame - export_job.last_sample_frame;
+            const int df = done_frames - export_job.last_sample_frame;
             const double inst_fps = static_cast<double>(df) / sample_dt;
             export_job.current_fps = (export_job.current_fps <= 0.0)
                                          ? inst_fps
                                          : (export_job.current_fps * 0.7 + inst_fps * 0.3);
             export_job.last_sample_ns = now_exp;
-            export_job.last_sample_frame = export_job.current_frame;
+            export_job.last_sample_frame = done_frames;
         }
 
         if (export_job.current_frame >= export_job.total_frames) {
+            {
+                std::lock_guard<std::mutex> lk(export_job.q_mtx);
+                export_job.input_done = true;
+            }
+            export_job.q_cv.notify_all();
+        }
+
+        if (export_job.current_frame >= export_job.total_frames &&
+            export_job.worker_done.load(std::memory_order_acquire)) {
+            if (export_job.worker.joinable()) {
+                export_job.worker.join();
+            }
             // Mix & encode ALL real unmuted timeline audio clips into ONE stereo AAC track
             std::vector<splice::media::ExportAudioSegment> audio_segs;
             size_t active_audio_tracks = 0;
@@ -1571,9 +1680,9 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                 if (compose_video_stack(tl_state.playhead,
                                         need_base_seek,
                                         scrub_released || !tl_state.playing,
+                                        true,
                                         true)) {
-                    compute.transition_for_sample(composited);
-                    last_preview_slot = 2; // sentinel: display `composited`
+                    last_preview_slot = 2; // sentinel: display `composited` (already transitioned in run_layer_stack!)
                 }
                 dirty = false;
             } else if (active_layers.size() == 1) {
@@ -2661,8 +2770,7 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                     ImGui::ProgressBar(prog, ImVec2(320.0f, 22.0f), ov);
                     ImGui::SameLine();
                     if (ImGui::Button("Cancel")) {
-                        export_job.encoder.close();
-                        export_job.active = false;
+                        export_job.cancel_and_join();
                         export_status = "Export cancelled.";
                     }
                     const double elapsed_s = static_cast<double>(SDL_GetTicksNS() - export_job.start_time_ns) * 1e-9;
@@ -2793,6 +2901,7 @@ int run_splice_app(const std::string& media_path, int max_frames) {
     }
 
     vk.wait_idle();
+    export_job.cancel_and_join();
     async_decoder.close();
     layer_decoders.clear();
     layer_gpu_cache.clear();

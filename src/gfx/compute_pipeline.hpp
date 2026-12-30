@@ -150,6 +150,22 @@ public:
                              const RenderTarget& base, const RenderTarget& composited,
                              const TransformColorParams& tc, const CompositeParams& cp);
 
+    // Batched multi-layer GPU pass: executes ALL active video/title/FX layers in ONE
+    // command buffer submission & ONE fence wait (optionally finishing in SHADER_READ_ONLY_OPTIMAL
+    // for direct ImGui preview sampling with zero extra barrier stall).
+    struct LayerPass {
+        const GpuFrame* src = nullptr; // nullptr => AdjustmentLayer applied to current composited base
+        TransformColorParams tc{};
+        CompositeParams cp{};
+    };
+    bool run_layer_stack(const std::vector<LayerPass>& layers,
+                         const RenderTarget& transformed,
+                         const RenderTarget& base,
+                         const RenderTarget& ping,
+                         const RenderTarget& composited,
+                         bool finish_for_sample,
+                         std::string* out_error = nullptr);
+
     [[nodiscard]] bool is_valid() const noexcept { return tc_pipeline_ != VK_NULL_HANDLE; }
     [[nodiscard]] bool has_nv12_pipeline() const noexcept { return nv12_pipeline_ != VK_NULL_HANDLE; }
 

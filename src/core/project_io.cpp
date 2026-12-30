@@ -57,8 +57,10 @@ std::vector<std::string> split_fields(const std::string& line) {
 }
 
 void write_keyframe_track(std::ostream& out, const char* param_name,
-                          const KeyframeTrack<float>& track) {
-    if (track.empty()) {
+                          const KeyframeTrack<float>& track,
+                          float neutral_default) {
+    const bool has_non_default = (std::abs(track.default_value() - neutral_default) > 1e-6f);
+    if (track.empty() && !has_non_default) {
         return;
     }
     out << "KFTRACK|" << param_name << '|' << track.default_value() << '\n';
@@ -116,7 +118,8 @@ bool save_project(const Project& project, const std::string& path, std::string* 
             << m.height << '|'
             << m.fps << '|'
             << (m.has_video ? 1 : 0) << '|'
-            << (m.has_audio ? 1 : 0) << '\n';
+            << (m.has_audio ? 1 : 0) << '|'
+            << m.audio_stream_count << '\n';
     }
 
     for (const auto& t : project.tracks) {
@@ -128,7 +131,8 @@ bool save_project(const Project& project, const std::string& path, std::string* 
             << (t.sync_locked ? 1 : 0) << '|'
             << static_cast<int>(t.blend_mode) << '|'
             << t.opacity << '|'
-            << t.volume << '\n';
+            << t.volume << '|'
+            << (t.solo ? 1 : 0) << '\n';
 
         for (const auto& c : t.clips) {
             out << "CLIP|" << c.id << '|'
@@ -143,11 +147,8 @@ bool save_project(const Project& project, const std::string& path, std::string* 
                 << c.fade_in << '|'
                 << c.fade_out << '\n';
 
-            if (c.kind != ClipKind::Media || c.transition_in != TransitionKind::None ||
-                c.transition_out != TransitionKind::None || c.blur_strength > 0.0f ||
-                c.vignette_strength > 0.0f || !c.enabled || std::abs(c.speed - 1.0f) > 1e-4f ||
-                c.reversed || c.crop_left > 0.0f || c.crop_right > 0.0f ||
-                c.crop_top > 0.0f || c.crop_bottom > 0.0f || c.crop_feather > 0.0f) {
+            {
+                // Always persist full extended clip metadata so no property is ever lost.
                 const auto& tp = c.text_props;
                 out << "CLIPEXT|"
                     << static_cast<int>(c.kind) << '|'
@@ -167,15 +168,15 @@ bool save_project(const Project& project, const std::string& path, std::string* 
                     << c.crop_bottom << '|' << c.crop_feather << '\n';
             }
 
-            write_keyframe_track(out, "pos_x", c.effects.pos_x);
-            write_keyframe_track(out, "pos_y", c.effects.pos_y);
-            write_keyframe_track(out, "scale_x", c.effects.scale_x);
-            write_keyframe_track(out, "scale_y", c.effects.scale_y);
-            write_keyframe_track(out, "rotation_deg", c.effects.rotation_deg);
-            write_keyframe_track(out, "brightness", c.effects.brightness);
-            write_keyframe_track(out, "contrast", c.effects.contrast);
-            write_keyframe_track(out, "saturation", c.effects.saturation);
-            write_keyframe_track(out, "opacity", c.effects.opacity);
+            write_keyframe_track(out, "pos_x", c.effects.pos_x, 0.0f);
+            write_keyframe_track(out, "pos_y", c.effects.pos_y, 0.0f);
+            write_keyframe_track(out, "scale_x", c.effects.scale_x, 1.0f);
+            write_keyframe_track(out, "scale_y", c.effects.scale_y, 1.0f);
+            write_keyframe_track(out, "rotation_deg", c.effects.rotation_deg, 0.0f);
+            write_keyframe_track(out, "brightness", c.effects.brightness, 0.0f);
+            write_keyframe_track(out, "contrast", c.effects.contrast, 1.0f);
+            write_keyframe_track(out, "saturation", c.effects.saturation, 1.0f);
+            write_keyframe_track(out, "opacity", c.effects.opacity, 1.0f);
         }
     }
 
@@ -224,6 +225,7 @@ bool load_project(const std::string& path, Project& out_project, std::string* ou
             m.fps = std::stod(f[7]);
             m.has_video = (f[8] != "0");
             m.has_audio = (f[9] != "0");
+            if (f.size() >= 11) m.audio_stream_count = std::stoi(f[10]);
             proj.media_bin.push_back(std::move(m));
         } else if (f[0] == "TRACK" && f.size() >= 9) {
             Track t{};
@@ -236,6 +238,7 @@ bool load_project(const std::string& path, Project& out_project, std::string* ou
             t.blend_mode = static_cast<BlendMode>(std::stoi(f[7]));
             t.opacity = std::stof(f[8]);
             if (f.size() >= 10) t.volume = std::stof(f[9]);
+            if (f.size() >= 11) t.solo = (f[10] != "0");
             proj.tracks.push_back(std::move(t));
         } else if (f[0] == "CLIP" && f.size() >= 9 && !proj.tracks.empty()) {
             Clip c{};
@@ -273,7 +276,7 @@ bool load_project(const std::string& path, Project& out_project, std::string* ou
             if (f.size() >= 26) c.vignette_radius = std::clamp(std::stof(f[25]), 0.1f, 1.2f);
             if (f.size() >= 29) {
                 c.enabled = (f[26] != "0");
-                c.speed = std::clamp(std::stof(f[27]), 0.0f, 8.0f);
+                c.speed = std::stof(f[27]); // unrestricted custom speed (negative = reverse)
                 c.reversed = (f[28] != "0");
             }
             if (f.size() >= 34) {
