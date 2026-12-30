@@ -817,4 +817,22 @@ void SplitUnderPlayheadCommand::undo(Project& project) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// MarkersSnapshotCommand
+// ---------------------------------------------------------------------------
+
+MarkersSnapshotCommand::MarkersSnapshotCommand(std::string label,
+                                               std::vector<TimelineMarker> before,
+                                               std::vector<TimelineMarker> after)
+    : label_(std::move(label)), before_(std::move(before)), after_(std::move(after)) {}
+
+bool MarkersSnapshotCommand::execute(Project& project) {
+    project.markers = after_;
+    return true;
+}
+
+void MarkersSnapshotCommand::undo(Project& project) {
+    project.markers = before_;
+}
+
 } // namespace splice::core

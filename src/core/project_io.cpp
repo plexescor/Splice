@@ -109,6 +109,13 @@ bool save_project(const Project& project, const std::string& path, std::string* 
         << project.saved_audio_scroll_y << '|'
         << project.saved_video_pane_frac << '\n';
 
+    for (const auto& mk : project.markers) {
+        out << "MARKER|" << mk.id << '|'
+            << mk.time << '|'
+            << mk.color_rgba << '|'
+            << escape_field(mk.label) << '\n';
+    }
+
     for (const auto& m : project.media_bin) {
         out << "MEDIA|" << m.id << '|'
             << escape_field(m.name) << '|'
@@ -177,6 +184,15 @@ bool save_project(const Project& project, const std::string& path, std::string* 
             write_keyframe_track(out, "contrast", c.effects.contrast, 1.0f);
             write_keyframe_track(out, "saturation", c.effects.saturation, 1.0f);
             write_keyframe_track(out, "opacity", c.effects.opacity, 1.0f);
+            write_keyframe_track(out, "blur_strength", c.effects.blur_strength, 0.0f);
+            write_keyframe_track(out, "vignette_strength", c.effects.vignette_strength, 0.0f);
+            write_keyframe_track(out, "vignette_radius", c.effects.vignette_radius, 0.68f);
+            write_keyframe_track(out, "crop_left", c.effects.crop_left, 0.0f);
+            write_keyframe_track(out, "crop_right", c.effects.crop_right, 0.0f);
+            write_keyframe_track(out, "crop_top", c.effects.crop_top, 0.0f);
+            write_keyframe_track(out, "crop_bottom", c.effects.crop_bottom, 0.0f);
+            write_keyframe_track(out, "crop_feather", c.effects.crop_feather, 0.0f);
+            write_keyframe_track(out, "speed", c.effects.speed, 1.0f);
         }
     }
 
@@ -214,6 +230,13 @@ bool load_project(const std::string& path, Project& out_project, std::string* ou
             if (f.size() >= 5) proj.saved_video_scroll_y = std::max(0.0f, std::stof(f[4]));
             if (f.size() >= 6) proj.saved_audio_scroll_y = std::max(0.0f, std::stof(f[5]));
             if (f.size() >= 7) proj.saved_video_pane_frac = std::clamp(std::stof(f[6]), 0.1f, 0.9f);
+        } else if (f[0] == "MARKER" && f.size() >= 5) {
+            TimelineMarker mk{};
+            mk.id = std::stoull(f[1]);
+            mk.time = std::max(0.0, std::stod(f[2]));
+            mk.color_rgba = static_cast<uint32_t>(std::stoul(f[3]));
+            mk.label = unescape_field(f[4]);
+            proj.markers.push_back(std::move(mk));
         } else if (f[0] == "MEDIA" && f.size() >= 10) {
             MediaItem m{};
             m.id = std::stoull(f[1]);

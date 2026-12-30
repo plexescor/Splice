@@ -15,6 +15,15 @@ EvaluatedClipEffects ClipEffects::evaluate(double clip_local_time) const noexcep
         .contrast = contrast.evaluate(clip_local_time),
         .saturation = saturation.evaluate(clip_local_time),
         .opacity = opacity.evaluate(clip_local_time),
+        .blur_strength = blur_strength.evaluate(clip_local_time),
+        .vignette_strength = vignette_strength.evaluate(clip_local_time),
+        .vignette_radius = vignette_radius.evaluate(clip_local_time),
+        .crop_left = crop_left.evaluate(clip_local_time),
+        .crop_right = crop_right.evaluate(clip_local_time),
+        .crop_top = crop_top.evaluate(clip_local_time),
+        .crop_bottom = crop_bottom.evaluate(clip_local_time),
+        .crop_feather = crop_feather.evaluate(clip_local_time),
+        .speed = speed.evaluate(clip_local_time),
     };
 }
 
@@ -28,6 +37,15 @@ KeyframeTrack<float>* ClipEffects::param_by_name(std::string_view name) noexcept
     if (name == "contrast") return &contrast;
     if (name == "saturation") return &saturation;
     if (name == "opacity") return &opacity;
+    if (name == "blur_strength") return &blur_strength;
+    if (name == "vignette_strength") return &vignette_strength;
+    if (name == "vignette_radius") return &vignette_radius;
+    if (name == "crop_left") return &crop_left;
+    if (name == "crop_right") return &crop_right;
+    if (name == "crop_top") return &crop_top;
+    if (name == "crop_bottom") return &crop_bottom;
+    if (name == "crop_feather") return &crop_feather;
+    if (name == "speed") return &speed;
     return nullptr;
 }
 
@@ -41,6 +59,15 @@ const KeyframeTrack<float>* ClipEffects::param_by_name(std::string_view name) co
     if (name == "contrast") return &contrast;
     if (name == "saturation") return &saturation;
     if (name == "opacity") return &opacity;
+    if (name == "blur_strength") return &blur_strength;
+    if (name == "vignette_strength") return &vignette_strength;
+    if (name == "vignette_radius") return &vignette_radius;
+    if (name == "crop_left") return &crop_left;
+    if (name == "crop_right") return &crop_right;
+    if (name == "crop_top") return &crop_top;
+    if (name == "crop_bottom") return &crop_bottom;
+    if (name == "crop_feather") return &crop_feather;
+    if (name == "speed") return &speed;
     return nullptr;
 }
 

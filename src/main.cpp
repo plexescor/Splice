@@ -1092,9 +1092,15 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                 ltc.brightness = ev.brightness;
                 ltc.contrast = ev.contrast;
                 ltc.saturation = ev.saturation;
-                ltc.blur_strength = layer.clip->blur_strength;
-                ltc.vignette_strength = layer.clip->vignette_strength;
-                ltc.vignette_radius = layer.clip->vignette_radius;
+                ltc.blur_strength = layer.clip->effects.blur_strength.empty()
+                                        ? layer.clip->blur_strength
+                                        : ev.blur_strength;
+                ltc.vignette_strength = layer.clip->effects.vignette_strength.empty()
+                                            ? layer.clip->vignette_strength
+                                            : ev.vignette_strength;
+                ltc.vignette_radius = layer.clip->effects.vignette_radius.empty()
+                                          ? layer.clip->vignette_radius
+                                          : ev.vignette_radius;
 
                 splice::gfx::CompositeParams lcp{};
                 lcp.opacity = ev.opacity * layer.clip->fade_multiplier(local_t) * layer.track->opacity;
@@ -1211,28 +1217,47 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                         layer_last_path[tid_key] = media->path;
                     }
                     const double prev_pts = layer_last_pts[tid_key];
+                    const double frame_tol = 1.0 / std::max(1.0, project.fps);
                     const double delta = src_t - prev_pts;
                     const bool same_clip = (layer_last_clip_id[tid_key] == layer.clip->id);
-                    const bool seq_ok = !force_seek && same_clip && prev_pts >= 0.0 && delta >= 0.0 && delta < 0.35;
-                    if (!seq_ok) {
-                        ldec.seek_seconds(src_t, exact_seek, nullptr);
-                        layer_last_clip_id[tid_key] = layer.clip->id;
-                    }
-                    splice::media::DecodedFrameInfo info{};
-                    if (ldec.decode_next_video_frame(scratch_av, &info, false)) {
-                        if (scratch_av->format == AV_PIX_FMT_VAAPI) {
-                            av_frame_unref(sw_transfer_av);
-                            if (av_hwframe_transfer_data(sw_transfer_av, scratch_av, 0) == 0) {
-                                VkResult vr = VK_SUCCESS;
-                                decoded_new = lgpu.upload_cpu_frame_linear_mapped(vk, sw_transfer_av, info.pts_seconds, &vr, &err);
-                            }
-                            av_frame_unref(sw_transfer_av);
-                        } else {
-                            VkResult vr = VK_SUCCESS;
-                            decoded_new = lgpu.upload_cpu_frame_linear_mapped(vk, scratch_av, info.pts_seconds, &vr, &err);
+                    const bool hold_current = !force_seek && same_clip && lgpu.is_valid() &&
+                                              prev_pts >= 0.0 && std::abs(delta) <= frame_tol * 0.5;
+                    if (hold_current) {
+                        // Slow-mo / freeze frame: reuse current decoded frame without advancing
+                        decoded_new = false;
+                    } else {
+                        const bool seq_ok = !force_seek && same_clip && prev_pts >= 0.0 &&
+                                            delta > frame_tol * 0.5 && delta < 0.35;
+                        if (!seq_ok) {
+                            ldec.seek_seconds(src_t, exact_seek, nullptr);
+                            layer_last_clip_id[tid_key] = layer.clip->id;
                         }
-                        av_frame_unref(scratch_av);
-                        layer_last_pts[tid_key] = info.pts_seconds;
+                        // Advance decoder until PTS reaches target src_t (handles fast-forward 2x/4x/etc.
+                        // smoothly without playing 1x and hard-jumping every 0.35s!).
+                        splice::media::DecodedFrameInfo info{};
+                        bool got_any = false;
+                        while (ldec.decode_next_video_frame(scratch_av, &info, false)) {
+                            got_any = true;
+                            layer_last_pts[tid_key] = info.pts_seconds;
+                            if (info.pts_seconds >= src_t - frame_tol * 0.5) {
+                                break;
+                            }
+                            av_frame_unref(scratch_av);
+                        }
+                        if (got_any) {
+                            if (scratch_av->format == AV_PIX_FMT_VAAPI) {
+                                av_frame_unref(sw_transfer_av);
+                                if (av_hwframe_transfer_data(sw_transfer_av, scratch_av, 0) == 0) {
+                                    VkResult vr = VK_SUCCESS;
+                                    decoded_new = lgpu.upload_cpu_frame_linear_mapped(vk, sw_transfer_av, info.pts_seconds, &vr, &err);
+                                }
+                                av_frame_unref(sw_transfer_av);
+                            } else {
+                                VkResult vr = VK_SUCCESS;
+                                decoded_new = lgpu.upload_cpu_frame_linear_mapped(vk, scratch_av, info.pts_seconds, &vr, &err);
+                            }
+                            av_frame_unref(scratch_av);
+                        }
                     }
                 }
                 got_frame = decoded_new || lgpu.is_valid();
@@ -1303,14 +1328,30 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                     ltc.brightness += (1.0f - p) * 0.9f;
                 }
             }
-            ltc.blur_strength = layer.clip->blur_strength;
-            ltc.vignette_strength = layer.clip->vignette_strength;
-            ltc.vignette_radius = layer.clip->vignette_radius;
-            ltc.crop_left = layer.clip->crop_left;
-            ltc.crop_right = layer.clip->crop_right;
-            ltc.crop_top = layer.clip->crop_top;
-            ltc.crop_bottom = layer.clip->crop_bottom;
-            ltc.crop_feather = layer.clip->crop_feather;
+            ltc.blur_strength = layer.clip->effects.blur_strength.empty()
+                                    ? layer.clip->blur_strength
+                                    : ev.blur_strength;
+            ltc.vignette_strength = layer.clip->effects.vignette_strength.empty()
+                                        ? layer.clip->vignette_strength
+                                        : ev.vignette_strength;
+            ltc.vignette_radius = layer.clip->effects.vignette_radius.empty()
+                                      ? layer.clip->vignette_radius
+                                      : ev.vignette_radius;
+            ltc.crop_left = layer.clip->effects.crop_left.empty()
+                                ? layer.clip->crop_left
+                                : ev.crop_left;
+            ltc.crop_right = layer.clip->effects.crop_right.empty()
+                                 ? layer.clip->crop_right
+                                 : ev.crop_right;
+            ltc.crop_top = layer.clip->effects.crop_top.empty()
+                               ? layer.clip->crop_top
+                               : ev.crop_top;
+            ltc.crop_bottom = layer.clip->effects.crop_bottom.empty()
+                                  ? layer.clip->crop_bottom
+                                  : ev.crop_bottom;
+            ltc.crop_feather = layer.clip->effects.crop_feather.empty()
+                                   ? layer.clip->crop_feather
+                                   : ev.crop_feather;
 
             splice::gfx::CompositeParams lcp{};
             lcp.opacity = ev.opacity * layer.clip->fade_multiplier(local_t) * trans_mul * layer.track->opacity;
@@ -1569,7 +1610,8 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                         audio_segs.push_back({m->path, c.audio_stream_index,
                                               c.timeline_start, c.in_point, c.out_point,
                                               track.volume * master_volume,
-                                              c.fade_in, c.fade_out});
+                                              c.fade_in, c.fade_out,
+                                              c.speed, c.reversed});
                         track_had_clip = true;
                     }
                 }
@@ -1943,6 +1985,30 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                     const auto ev = active->effects.evaluate(local_t);
                     const float new_rot = ev.rotation_deg;
                     const float new_op = ev.opacity * active->fade_multiplier(local_t);
+                    const float ev_blur = active->effects.blur_strength.empty()
+                                              ? active->blur_strength
+                                              : ev.blur_strength;
+                    const float ev_vig = active->effects.vignette_strength.empty()
+                                             ? active->vignette_strength
+                                             : ev.vignette_strength;
+                    const float ev_vig_r = active->effects.vignette_radius.empty()
+                                               ? active->vignette_radius
+                                               : ev.vignette_radius;
+                    const float ev_cl = active->effects.crop_left.empty()
+                                            ? active->crop_left
+                                            : ev.crop_left;
+                    const float ev_cr = active->effects.crop_right.empty()
+                                            ? active->crop_right
+                                            : ev.crop_right;
+                    const float ev_ct = active->effects.crop_top.empty()
+                                            ? active->crop_top
+                                            : ev.crop_top;
+                    const float ev_cb = active->effects.crop_bottom.empty()
+                                            ? active->crop_bottom
+                                            : ev.crop_bottom;
+                    const float ev_cf = active->effects.crop_feather.empty()
+                                            ? active->crop_feather
+                                            : ev.crop_feather;
                     const bool params_diff =
                         (std::abs(tc.pos_x - ev.pos_x) > 1e-4f) ||
                         (std::abs(tc.pos_y - ev.pos_y) > 1e-4f) ||
@@ -1952,14 +2018,14 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                         (std::abs(tc.brightness - ev.brightness) > 1e-4f) ||
                         (std::abs(tc.contrast - ev.contrast) > 1e-4f) ||
                         (std::abs(tc.saturation - ev.saturation) > 1e-4f) ||
-                        (std::abs(tc.blur_strength - active->blur_strength) > 1e-4f) ||
-                        (std::abs(tc.vignette_strength - active->vignette_strength) > 1e-4f) ||
-                        (std::abs(tc.vignette_radius - active->vignette_radius) > 1e-4f) ||
-                        (std::abs(tc.crop_left - active->crop_left) > 1e-4f) ||
-                        (std::abs(tc.crop_right - active->crop_right) > 1e-4f) ||
-                        (std::abs(tc.crop_top - active->crop_top) > 1e-4f) ||
-                        (std::abs(tc.crop_bottom - active->crop_bottom) > 1e-4f) ||
-                        (std::abs(tc.crop_feather - active->crop_feather) > 1e-4f) ||
+                        (std::abs(tc.blur_strength - ev_blur) > 1e-4f) ||
+                        (std::abs(tc.vignette_strength - ev_vig) > 1e-4f) ||
+                        (std::abs(tc.vignette_radius - ev_vig_r) > 1e-4f) ||
+                        (std::abs(tc.crop_left - ev_cl) > 1e-4f) ||
+                        (std::abs(tc.crop_right - ev_cr) > 1e-4f) ||
+                        (std::abs(tc.crop_top - ev_ct) > 1e-4f) ||
+                        (std::abs(tc.crop_bottom - ev_cb) > 1e-4f) ||
+                        (std::abs(tc.crop_feather - ev_cf) > 1e-4f) ||
                         (std::abs(cp.opacity - new_op) > 1e-4f);
                     tc.pos_x = ev.pos_x;
                     tc.pos_y = ev.pos_y;
@@ -1969,14 +2035,14 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                     tc.brightness = ev.brightness;
                     tc.contrast = ev.contrast;
                     tc.saturation = ev.saturation;
-                    tc.blur_strength = active->blur_strength;
-                    tc.vignette_strength = active->vignette_strength;
-                    tc.vignette_radius = active->vignette_radius;
-                    tc.crop_left = active->crop_left;
-                    tc.crop_right = active->crop_right;
-                    tc.crop_top = active->crop_top;
-                    tc.crop_bottom = active->crop_bottom;
-                    tc.crop_feather = active->crop_feather;
+                    tc.blur_strength = ev_blur;
+                    tc.vignette_strength = ev_vig;
+                    tc.vignette_radius = ev_vig_r;
+                    tc.crop_left = ev_cl;
+                    tc.crop_right = ev_cr;
+                    tc.crop_top = ev_ct;
+                    tc.crop_bottom = ev_cb;
+                    tc.crop_feather = ev_cf;
                     cp.opacity = new_op;
                     if (params_diff) {
                         dirty = true;

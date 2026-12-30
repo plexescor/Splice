@@ -230,6 +230,23 @@ private:
     std::vector<Track> after_;
 };
 
+// Atomic snapshot command for ANY timeline marker mutation
+// (add, delete, recolor, rename marker).
+class MarkersSnapshotCommand final : public Command {
+public:
+    MarkersSnapshotCommand(std::string label,
+                           std::vector<TimelineMarker> before,
+                           std::vector<TimelineMarker> after);
+    bool execute(Project& project) override;
+    void undo(Project& project) override;
+    [[nodiscard]] std::string name() const override { return label_; }
+
+private:
+    std::string label_;
+    std::vector<TimelineMarker> before_;
+    std::vector<TimelineMarker> after_;
+};
+
 // Splits all clips under the given playhead atomically as one command.
 class SplitUnderPlayheadCommand final : public Command {
 public:

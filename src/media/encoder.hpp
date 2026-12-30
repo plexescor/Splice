@@ -41,6 +41,8 @@ struct ExportAudioSegment {
     float gain = 1.0f;
     double fade_in = 0.0;
     double fade_out = 0.0;
+    float speed = 1.0f;
+    bool reversed = false;
 };
 
 struct ExportConfig {

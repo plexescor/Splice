@@ -499,47 +499,130 @@ bool MediaEncoder::encode_timeline_audio(const std::vector<ExportAudioSegment>& 
 
         const size_t dst_start = static_cast<size_t>(std::max(0.0, seg.timeline_start) * sr);
         const size_t max_copy = static_cast<size_t>(seg_dur * sr);
-        size_t written = 0;
+        const double eff_speed = seg.reversed ? -static_cast<double>(seg.speed)
+                                              : static_cast<double>(seg.speed);
+        const double abs_speed = std::abs(eff_speed);
+        const bool is_freeze = (abs_speed <= 1e-4);
+        const bool is_reverse = (eff_speed < 0.0);
+        const bool is_normal_1x = (!is_reverse && std::abs(abs_speed - 1.0) <= 1e-3);
 
-        while (written < max_copy && av_read_frame(fmt, pkt) >= 0) {
-            if (pkt->stream_index == aidx && avcodec_send_packet(ctx, pkt) >= 0) {
-                while (written < max_copy && avcodec_receive_frame(ctx, frm) == 0) {
-                    const int out_n = av_rescale_rnd(
-                        swr_get_delay(swr, ctx->sample_rate) + frm->nb_samples,
-                        sr, ctx->sample_rate, AV_ROUND_UP);
-                    if (out_n > 0) {
-                        tmp_l.resize(static_cast<size_t>(out_n));
-                        tmp_r.resize(static_cast<size_t>(out_n));
-                        uint8_t* dst[2] = {
-                            reinterpret_cast<uint8_t*>(tmp_l.data()),
-                            reinterpret_cast<uint8_t*>(tmp_r.data()),
-                        };
-                        const int conv = swr_convert(
-                            swr, dst, out_n,
-                            const_cast<const uint8_t**>(frm->data), frm->nb_samples);
-                        for (int i = 0; i < conv && written < max_copy; ++i) {
-                            const size_t di = dst_start + written;
-                            if (di < total_samples) {
-                                const double lt = static_cast<double>(written) / static_cast<double>(sr);
-                                float fm = 1.0f;
-                                if (seg.fade_in > 1e-6 && lt < seg.fade_in) {
-                                    fm = std::max(0.0f, static_cast<float>(lt / seg.fade_in));
+        if (is_freeze || max_copy == 0) {
+            av_frame_free(&frm);
+            av_packet_free(&pkt);
+            swr_free(&swr);
+            avcodec_free_context(&ctx);
+            avformat_close_input(&fmt);
+            continue;
+        }
+
+        if (is_normal_1x) {
+            size_t written = 0;
+            while (written < max_copy && av_read_frame(fmt, pkt) >= 0) {
+                if (pkt->stream_index == aidx && avcodec_send_packet(ctx, pkt) >= 0) {
+                    while (written < max_copy && avcodec_receive_frame(ctx, frm) == 0) {
+                        const int out_n = av_rescale_rnd(
+                            swr_get_delay(swr, ctx->sample_rate) + frm->nb_samples,
+                            sr, ctx->sample_rate, AV_ROUND_UP);
+                        if (out_n > 0) {
+                            tmp_l.resize(static_cast<size_t>(out_n));
+                            tmp_r.resize(static_cast<size_t>(out_n));
+                            uint8_t* dst[2] = {
+                                reinterpret_cast<uint8_t*>(tmp_l.data()),
+                                reinterpret_cast<uint8_t*>(tmp_r.data()),
+                            };
+                            const int conv = swr_convert(
+                                swr, dst, out_n,
+                                const_cast<const uint8_t**>(frm->data), frm->nb_samples);
+                            for (int i = 0; i < conv && written < max_copy; ++i) {
+                                const size_t di = dst_start + written;
+                                if (di < total_samples) {
+                                    const double lt = static_cast<double>(written) / static_cast<double>(sr);
+                                    float fm = 1.0f;
+                                    if (seg.fade_in > 1e-6 && lt < seg.fade_in) {
+                                        fm = std::max(0.0f, static_cast<float>(lt / seg.fade_in));
+                                    }
+                                    const double rem = seg_dur - lt;
+                                    if (seg.fade_out > 1e-6 && rem < seg.fade_out) {
+                                        fm = std::min(fm, std::max(0.0f, static_cast<float>(rem / seg.fade_out)));
+                                    }
+                                    const float g = seg.gain * fm;
+                                    mix_l[di] += tmp_l[static_cast<size_t>(i)] * g;
+                                    mix_r[di] += tmp_r[static_cast<size_t>(i)] * g;
                                 }
-                                const double rem = seg_dur - lt;
-                                if (seg.fade_out > 1e-6 && rem < seg.fade_out) {
-                                    fm = std::min(fm, std::max(0.0f, static_cast<float>(rem / seg.fade_out)));
-                                }
-                                const float g = seg.gain * fm;
-                                mix_l[di] += tmp_l[static_cast<size_t>(i)] * g;
-                                mix_r[di] += tmp_r[static_cast<size_t>(i)] * g;
+                                ++written;
                             }
-                            ++written;
                         }
+                        av_frame_unref(frm);
                     }
-                    av_frame_unref(frm);
+                }
+                av_packet_unref(pkt);
+            }
+        } else {
+            // Retimed / reversed export audio: decode full source span, optionally reverse,
+            // and linearly resample to exact timeline output length.
+            const size_t src_needed = static_cast<size_t>(std::ceil(static_cast<double>(max_copy) * abs_speed)) + 4;
+            std::vector<float> src_l, src_r;
+            src_l.reserve(std::min<size_t>(src_needed, static_cast<size_t>(sr) * 600));
+            src_r.reserve(std::min<size_t>(src_needed, static_cast<size_t>(sr) * 600));
+
+            while (src_l.size() < src_needed && av_read_frame(fmt, pkt) >= 0) {
+                if (pkt->stream_index == aidx && avcodec_send_packet(ctx, pkt) >= 0) {
+                    while (src_l.size() < src_needed && avcodec_receive_frame(ctx, frm) == 0) {
+                        const int out_n = av_rescale_rnd(
+                            swr_get_delay(swr, ctx->sample_rate) + frm->nb_samples,
+                            sr, ctx->sample_rate, AV_ROUND_UP);
+                        if (out_n > 0) {
+                            tmp_l.resize(static_cast<size_t>(out_n));
+                            tmp_r.resize(static_cast<size_t>(out_n));
+                            uint8_t* dst[2] = {
+                                reinterpret_cast<uint8_t*>(tmp_l.data()),
+                                reinterpret_cast<uint8_t*>(tmp_r.data()),
+                            };
+                            const int conv = swr_convert(
+                                swr, dst, out_n,
+                                const_cast<const uint8_t**>(frm->data), frm->nb_samples);
+                            for (int i = 0; i < conv && src_l.size() < src_needed; ++i) {
+                                src_l.push_back(tmp_l[static_cast<size_t>(i)]);
+                                src_r.push_back(tmp_r[static_cast<size_t>(i)]);
+                            }
+                        }
+                        av_frame_unref(frm);
+                    }
+                }
+                av_packet_unref(pkt);
+            }
+
+            if (is_reverse) {
+                std::reverse(src_l.begin(), src_l.end());
+                std::reverse(src_r.begin(), src_r.end());
+            }
+
+            if (src_l.size() >= 2) {
+                for (size_t written = 0; written < max_copy; ++written) {
+                    const double fpos = static_cast<double>(written) * abs_speed;
+                    const size_t i0 = static_cast<size_t>(fpos);
+                    if (i0 + 1 >= src_l.size()) break;
+                    const float frac = static_cast<float>(fpos - static_cast<double>(i0));
+                    const float sl = src_l[i0] + (src_l[i0 + 1] - src_l[i0]) * frac;
+                    const float srr = src_r[i0] + (src_r[i0 + 1] - src_r[i0]) * frac;
+
+                    const size_t di = dst_start + written;
+                    if (di < total_samples) {
+                        const double lt = static_cast<double>(written) / static_cast<double>(sr);
+                        float fm = 1.0f;
+                        if (seg.fade_in > 1e-6 && lt < seg.fade_in) {
+                            fm = std::max(0.0f, static_cast<float>(lt / seg.fade_in));
+                        }
+                        const double rem = seg_dur - lt;
+                        if (seg.fade_out > 1e-6 && rem < seg.fade_out) {
+                            fm = std::min(fm, std::max(0.0f, static_cast<float>(rem / seg.fade_out)));
+                        }
+                        const float g = seg.gain * fm;
+                        mix_l[di] += sl * g;
+                        mix_r[di] += srr * g;
+                    }
                 }
             }
-            av_packet_unref(pkt);
         }
 
         ++mixed_count;

@@ -15,6 +15,31 @@ namespace splice::ui {
 
 namespace {
 
+// Default marker color (Red) + 20 most common marker colors
+ImU32 g_default_marker_color = IM_COL32(255, 59, 59, 255);
+constexpr ImU32 kMarkerPalette[20] = {
+    IM_COL32(255,  59,  59, 255), // Red (default)
+    IM_COL32(255, 107,  74, 255), // Coral
+    IM_COL32(255, 149,   0, 255), // Orange
+    IM_COL32(255, 196,   0, 255), // Amber
+    IM_COL32(255, 235,  59, 255), // Yellow
+    IM_COL32(162, 224,  48, 255), // Lime
+    IM_COL32( 52, 199,  89, 255), // Green
+    IM_COL32( 16, 185, 129, 255), // Emerald
+    IM_COL32( 20, 184, 166, 255), // Teal
+    IM_COL32( 56, 189, 248, 255), // Cyan
+    IM_COL32( 96, 165, 250, 255), // Sky
+    IM_COL32( 59, 130, 246, 255), // Blue
+    IM_COL32( 99, 102, 241, 255), // Indigo
+    IM_COL32(139,  92, 246, 255), // Violet
+    IM_COL32(168,  85, 247, 255), // Purple
+    IM_COL32(217,  70, 239, 255), // Magenta
+    IM_COL32(236,  72, 153, 255), // Pink
+    IM_COL32(244,  63,  94, 255), // Rose
+    IM_COL32(245, 247, 250, 255), // White
+    IM_COL32(148, 163, 184, 255), // Gray
+};
+
 constexpr float kHeaderWidth = 172.0f;
 constexpr float kRulerHeight = 28.0f;
 constexpr float kTrackHeight = 58.0f;
@@ -740,6 +765,16 @@ void handle_timeline_shortcuts(core::Project& project,
         state.snap_enabled = !state.snap_enabled;
     } else if (keybinds.is_action_pressed("edit.toggle_audio_skim")) {
         state.audio_skim_enabled = !state.audio_skim_enabled;
+    } else if (keybinds.is_action_pressed("timeline.add_marker")) {
+        auto before = project.markers;
+        core::TimelineMarker mk{};
+        mk.id = project.next_id();
+        mk.time = std::max(0.0, state.playhead);
+        mk.color_rgba = g_default_marker_color;
+        project.markers.push_back(std::move(mk));
+        commands.execute(
+            std::make_unique<core::MarkersSnapshotCommand>("Add Marker", before, project.markers),
+            project);
     } else if (keybinds.is_action_pressed("nav.step_back", true)) {
         state.playhead = std::max(0.0, state.playhead - frame_step * (shift ? 10.0 : 1.0));
         state.playhead_scrubbed = true;
@@ -832,6 +867,19 @@ void draw_timeline_panel(core::Project& project,
         state.audio_skim_enabled = !state.audio_skim_enabled;
     }
     hover_tooltip("Toggle audio skimming (short audio preview) while scrubbing (A)");
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Marker (M)")) {
+        auto before = project.markers;
+        core::TimelineMarker mk{};
+        mk.id = project.next_id();
+        mk.time = std::max(0.0, state.playhead);
+        mk.color_rgba = g_default_marker_color;
+        project.markers.push_back(std::move(mk));
+        commands.execute(
+            std::make_unique<core::MarkersSnapshotCommand>("Add Marker", before, project.markers),
+            project);
+    }
+    hover_tooltip("Drop a colored timeline marker at the playhead (M) — right-click marker pin to pick from 20 colors or label it");
     ImGui::SameLine(0.0f, 10.0f);
     if (ImGui::SmallButton("+V")) {
         auto before = project.tracks;
@@ -1066,6 +1114,9 @@ void draw_timeline_panel(core::Project& project,
 
         try_target(0.0);
         if (include_playhead) try_target(state.playhead);
+        for (const auto& mk : project.markers) {
+            try_target(mk.time);
+        }
         for (const auto& tr : project.tracks) {
             for (const auto& c : tr.clips) {
                 if (c.id == ignore_clip) continue;
@@ -2838,6 +2889,98 @@ void draw_timeline_panel(core::Project& project,
         ImGui::SameLine();
         if (ImGui::Button("Cancel", ImVec2(90.0f, 0.0f))) {
             ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
+
+    // Draw timeline markers (flag pin on ruler + faint vertical guide line)
+    static uint64_t edit_marker_id = 0;
+    static std::vector<core::TimelineMarker> marker_label_before;
+    dl->PushClipRect(ImVec2(timeline_x0, area_min.y), ImVec2(canvas_max.x, canvas_max.y), true);
+    for (const auto& mk : project.markers) {
+        const float mx = timeline_x0 + static_cast<float>(mk.time * state.pixels_per_second) - state.scroll_x;
+        if (mx < timeline_x0 - 10.0f || mx > canvas_max.x + 10.0f) continue;
+        const ImU32 mc = static_cast<ImU32>(mk.color_rgba);
+        const ImU32 mc_guide = (mc & 0x00FFFFFFu) | 0x44000000u;
+        dl->AddLine(ImVec2(mx, area_min.y + kRulerHeight), ImVec2(mx, canvas_max.y), mc_guide, 1.0f);
+        // Flag pin on ruler top
+        dl->AddTriangleFilled(
+            ImVec2(mx - 6.0f, area_min.y + 1.0f),
+            ImVec2(mx + 6.0f, area_min.y + 1.0f),
+            ImVec2(mx, area_min.y + 13.0f),
+            mc);
+        if (!mk.label.empty()) {
+            dl->AddText(ImVec2(mx + 7.0f, area_min.y + 1.0f), mc, mk.label.c_str());
+        }
+        // Click pin to jump playhead; right-click pin to edit label / 20-color palette / delete
+        const bool over_pin = (mouse.x >= mx - 7.0f && mouse.x <= mx + 7.0f &&
+                               mouse.y >= area_min.y && mouse.y <= area_min.y + 16.0f);
+        if (over_pin && canvas_hovered) {
+            if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+                state.playhead = mk.time;
+                state.playhead_scrubbed = true;
+            } else if (ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
+                edit_marker_id = mk.id;
+                marker_label_before.clear();
+                ImGui::OpenPopup("##marker_edit_popup");
+            }
+            hover_tooltip(mk.label.empty()
+                              ? "Marker (click to jump • right-click for color/label/delete)"
+                              : mk.label.c_str());
+        }
+    }
+    dl->PopClipRect();
+
+    if (ImGui::BeginPopup("##marker_edit_popup")) {
+        auto it = std::find_if(project.markers.begin(), project.markers.end(),
+                               [&](const core::TimelineMarker& m) { return m.id == edit_marker_id; });
+        if (it == project.markers.end()) {
+            ImGui::CloseCurrentPopup();
+        } else {
+            char mbuf[128]{};
+            std::snprintf(mbuf, sizeof(mbuf), "%s", it->label.c_str());
+            if (ImGui::InputText("Label", mbuf, sizeof(mbuf))) {
+                if (marker_label_before.empty()) {
+                    marker_label_before = project.markers;
+                }
+                it->label = mbuf;
+            }
+            if (ImGui::IsItemDeactivatedAfterEdit() && !marker_label_before.empty()) {
+                commands.execute(
+                    std::make_unique<core::MarkersSnapshotCommand>(
+                        "Rename Marker", marker_label_before, project.markers),
+                    project);
+                marker_label_before.clear();
+            }
+            ImGui::SeparatorText("Color (20 presets)");
+            for (int ci = 0; ci < 20; ++ci) {
+                if (ci % 5 != 0) ImGui::SameLine(0.0f, 4.0f);
+                ImGui::PushID(ci);
+                const ImVec4 c4 = ImGui::ColorConvertU32ToFloat4(kMarkerPalette[ci]);
+                const bool is_cur = (it->color_rgba == static_cast<uint32_t>(kMarkerPalette[ci]));
+                if (is_cur) ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 2.0f);
+                if (ImGui::ColorButton("##mc", c4, ImGuiColorEditFlags_NoTooltip, ImVec2(22.0f, 22.0f))) {
+                    auto before = project.markers;
+                    it->color_rgba = static_cast<uint32_t>(kMarkerPalette[ci]);
+                    g_default_marker_color = kMarkerPalette[ci];
+                    commands.execute(
+                        std::make_unique<core::MarkersSnapshotCommand>(
+                            "Recolor Marker", before, project.markers),
+                        project);
+                }
+                if (is_cur) ImGui::PopStyleVar();
+                ImGui::PopID();
+            }
+            ImGui::Separator();
+            if (ImGui::Button("Delete Marker", ImVec2(-1.0f, 0.0f))) {
+                auto before = project.markers;
+                project.markers.erase(it);
+                commands.execute(
+                    std::make_unique<core::MarkersSnapshotCommand>(
+                        "Delete Marker", before, project.markers),
+                    project);
+                ImGui::CloseCurrentPopup();
+            }
         }
         ImGui::EndPopup();
     }

@@ -60,6 +60,7 @@ void KeybindingManager::reset_defaults() {
         {"edit.toggle_link", "Attach / Detach A/V link", "Editing", {ImGuiKey_L}},
         {"edit.toggle_snap", "Toggle timeline snapping", "Editing", {ImGuiKey_N}},
         {"edit.toggle_audio_skim", "Toggle audio skimming during scrub", "Editing", {ImGuiKey_A}},
+        {"timeline.add_marker", "Add marker at playhead", "Timeline View", {ImGuiKey_M}},
         {"edit.toggle_disable", "Enable / Disable selected clip(s)", "Editing", {ImGuiKey_D}},
         {"edit.copy", "Copy selected clip(s)", "Editing", {ImGuiKey_C, true, false, false}},
         {"edit.cut", "Cut selected clip(s)", "Editing", {ImGuiKey_X, true, false, false}},

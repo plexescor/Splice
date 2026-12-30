@@ -1,6 +1,10 @@
 ### ⚠️ This shit is fully vibe coded 🥀
 
-# Splice
+<p align="center">
+  <img src="assets/icons/splice_logo.svg" alt="Splice logo" width="96" height="96" />
+</p>
+
+<h1 align="center">Splice</h1>
 
 A native, Linux-first non-linear video editor written in **C++23** and engineered for **integrated GPUs** (unified memory architecture). Uses **Vulkan compute shaders**, **zero-copy VAAPI → DRM-PRIME → Vulkan DMA-BUF import**, **VMA** memory budget management, **SDL3** (Wayland-first), **FFmpeg**, and **Dear ImGui** (docking branch) — with zero Qt or GTK dependencies.
 

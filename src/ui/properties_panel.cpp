@@ -273,6 +273,15 @@ PropertiesPanelResult draw_properties_panel(core::Project& project,
     ImGui::TextDisabled("Start %.2fs  •  Dur %.2fs  •  In %.2fs / Out %.2fs",
                         clip.timeline_start, clip.duration(), clip.in_point, clip.out_point);
     if (ImGui::Checkbox("Enabled (D)", &clip.enabled)) {
+        auto before = project.tracks;
+        const bool new_en = clip.enabled;
+        clip.enabled = !new_en;
+        before = project.tracks;
+        clip.enabled = new_en;
+        commands.execute(
+            std::make_unique<core::ProjectSnapshotCommand>(
+                new_en ? "Enable Clip" : "Disable Clip", before, project.tracks),
+            project);
         res.params_changed = true;
     }
     if (is_video) {
@@ -448,21 +457,61 @@ PropertiesPanelResult draw_properties_panel(core::Project& project,
                 res.params_changed = true;
             }
         }
-        res.params_changed |= precision_slider_float("Blur", &clip.blur_strength, 0.0f, 1.0f, "%.2f").changed;
-        res.params_changed |= precision_slider_float("Vignette", &clip.vignette_strength, 0.0f, 1.0f, "%.2f").changed;
-        if (clip.vignette_strength > 0.0f) {
-            res.params_changed |= precision_slider_float("Vignette Radius", &clip.vignette_radius, 0.2f, 1.0f, "%.2f").changed;
+        float ui_blur = clip.effects.blur_strength.empty() ? clip.blur_strength : ev.blur_strength;
+        float ui_vig = clip.effects.vignette_strength.empty() ? clip.vignette_strength : ev.vignette_strength;
+        float ui_vig_rad = clip.effects.vignette_radius.empty() ? clip.vignette_radius : ev.vignette_radius;
+        if (keyable_slider("Blur", "blur_strength", &ui_blur, 0.0f, 1.0f, "%.2f",
+                           project, commands, clip, tl_state, local_time, icons)) {
+            clip.blur_strength = ui_blur;
+            res.params_changed = true;
+        }
+        if (keyable_slider("Vignette", "vignette_strength", &ui_vig, 0.0f, 1.0f, "%.2f",
+                           project, commands, clip, tl_state, local_time, icons)) {
+            clip.vignette_strength = ui_vig;
+            res.params_changed = true;
+        }
+        if (ui_vig > 0.0f || !clip.effects.vignette_radius.empty()) {
+            if (keyable_slider("Vignette Rad", "vignette_radius", &ui_vig_rad, 0.2f, 1.0f, "%.2f",
+                               project, commands, clip, tl_state, local_time, icons)) {
+                clip.vignette_radius = ui_vig_rad;
+                res.params_changed = true;
+            }
         }
 
         ImGui::SeparatorText("Crop");
-        res.params_changed |= precision_slider_float("Crop Left", &clip.crop_left, 0.0f, 0.49f, "%.2f").changed;
-        res.params_changed |= precision_slider_float("Crop Right", &clip.crop_right, 0.0f, 0.49f, "%.2f").changed;
-        res.params_changed |= precision_slider_float("Crop Top", &clip.crop_top, 0.0f, 0.49f, "%.2f").changed;
-        res.params_changed |= precision_slider_float("Crop Bottom", &clip.crop_bottom, 0.0f, 0.49f, "%.2f").changed;
-        res.params_changed |= precision_slider_float("Crop Feather", &clip.crop_feather, 0.0f, 0.20f, "%.3f").changed;
+        float ui_cl = clip.effects.crop_left.empty() ? clip.crop_left : ev.crop_left;
+        float ui_cr = clip.effects.crop_right.empty() ? clip.crop_right : ev.crop_right;
+        float ui_ct = clip.effects.crop_top.empty() ? clip.crop_top : ev.crop_top;
+        float ui_cb = clip.effects.crop_bottom.empty() ? clip.crop_bottom : ev.crop_bottom;
+        float ui_cf = clip.effects.crop_feather.empty() ? clip.crop_feather : ev.crop_feather;
+        if (keyable_slider("Crop Left", "crop_left", &ui_cl, 0.0f, 0.49f, "%.2f",
+                           project, commands, clip, tl_state, local_time, icons)) {
+            clip.crop_left = ui_cl; res.params_changed = true;
+        }
+        if (keyable_slider("Crop Right", "crop_right", &ui_cr, 0.0f, 0.49f, "%.2f",
+                           project, commands, clip, tl_state, local_time, icons)) {
+            clip.crop_right = ui_cr; res.params_changed = true;
+        }
+        if (keyable_slider("Crop Top", "crop_top", &ui_ct, 0.0f, 0.49f, "%.2f",
+                           project, commands, clip, tl_state, local_time, icons)) {
+            clip.crop_top = ui_ct; res.params_changed = true;
+        }
+        if (keyable_slider("Crop Bottom", "crop_bottom", &ui_cb, 0.0f, 0.49f, "%.2f",
+                           project, commands, clip, tl_state, local_time, icons)) {
+            clip.crop_bottom = ui_cb; res.params_changed = true;
+        }
+        if (keyable_slider("Crop Feather", "crop_feather", &ui_cf, 0.0f, 0.20f, "%.3f",
+                           project, commands, clip, tl_state, local_time, icons)) {
+            clip.crop_feather = ui_cf; res.params_changed = true;
+        }
         if (ImGui::SmallButton("Reset Crop")) {
             auto before = project.tracks;
             clip.crop_left = clip.crop_right = clip.crop_top = clip.crop_bottom = clip.crop_feather = 0.0f;
+            clip.effects.crop_left.set_default(0.0f);
+            clip.effects.crop_right.set_default(0.0f);
+            clip.effects.crop_top.set_default(0.0f);
+            clip.effects.crop_bottom.set_default(0.0f);
+            clip.effects.crop_feather.set_default(0.0f);
             commands.execute(
                 std::make_unique<core::ProjectSnapshotCommand>("Reset Crop", before, project.tracks),
                 project);
@@ -472,6 +521,7 @@ PropertiesPanelResult draw_properties_panel(core::Project& project,
         ImGui::SeparatorText("Speed & Retiming");
         const bool is_frozen = (std::abs(clip.speed) <= 1e-4f);
         auto apply_speed_to_group = [&](float new_sp, bool clear_rev = false) {
+            auto before = project.tracks;
             // Rescale clip (and any transitively linked siblings) so timeline length matches speed!
             std::vector<core::ClipId> frontier = {clip.id};
             std::vector<core::ClipId> group = {clip.id};
@@ -497,18 +547,28 @@ PropertiesPanelResult draw_properties_panel(core::Project& project,
             for (const auto gid : group) {
                 if (auto gl = project.find_clip(gid); gl.clip) {
                     gl.clip->set_speed_and_rescale(new_sp);
+                    if (gl.clip->effects.speed.empty()) {
+                        gl.clip->effects.speed.set_default(new_sp);
+                    }
                     if (clear_rev) gl.clip->reversed = false;
                 }
             }
+            commands.execute(
+                std::make_unique<core::ProjectSnapshotCommand>("Change Clip Speed", before, project.tracks),
+                project);
             res.params_changed = true;
         };
 
-        float sp_edit = clip.speed;
-        const auto sp_res = precision_slider_float(
-            "Speed", &sp_edit, -100.0f, 500.0f,
-            is_frozen ? "Freeze (0x)" : "%.2fx");
-        if (sp_res.changed) {
-            apply_speed_to_group(sp_edit);
+        float sp_edit = clip.effects.speed.empty() ? clip.speed : ev.speed;
+        if (keyable_slider("Speed", "speed", &sp_edit, -100.0f, 500.0f,
+                           is_frozen ? "Freeze (0x)" : "%.2fx",
+                           project, commands, clip, tl_state, local_time, icons)) {
+            if (clip.effects.speed.empty()) {
+                apply_speed_to_group(sp_edit);
+            } else {
+                clip.speed = sp_edit;
+                res.params_changed = true;
+            }
         }
         if (ImGui::SmallButton("-1x")) apply_speed_to_group(-1.0f, true);
         ImGui::SameLine();
@@ -522,6 +582,13 @@ PropertiesPanelResult draw_properties_panel(core::Project& project,
         ImGui::SameLine();
         if (ImGui::SmallButton("4x")) apply_speed_to_group(4.0f);
         if (ImGui::Checkbox("Reverse", &clip.reversed)) {
+            const bool new_rev = clip.reversed;
+            clip.reversed = !new_rev;
+            auto before = project.tracks;
+            clip.reversed = new_rev;
+            commands.execute(
+                std::make_unique<core::ProjectSnapshotCommand>("Toggle Reverse", before, project.tracks),
+                project);
             res.params_changed = true;
         }
         ImGui::SameLine();

@@ -84,6 +84,15 @@ struct EvaluatedClipEffects {
     float contrast = 1.0f;
     float saturation = 1.0f;
     float opacity = 1.0f;
+    float blur_strength = 0.0f;
+    float vignette_strength = 0.0f;
+    float vignette_radius = 0.68f;
+    float crop_left = 0.0f;
+    float crop_right = 0.0f;
+    float crop_top = 0.0f;
+    float crop_bottom = 0.0f;
+    float crop_feather = 0.0f;
+    float speed = 1.0f;
 };
 
 struct ClipEffects {
@@ -96,6 +105,15 @@ struct ClipEffects {
     KeyframeTrack<float> contrast{1.0f};
     KeyframeTrack<float> saturation{1.0f};
     KeyframeTrack<float> opacity{1.0f};
+    KeyframeTrack<float> blur_strength{0.0f};
+    KeyframeTrack<float> vignette_strength{0.0f};
+    KeyframeTrack<float> vignette_radius{0.68f};
+    KeyframeTrack<float> crop_left{0.0f};
+    KeyframeTrack<float> crop_right{0.0f};
+    KeyframeTrack<float> crop_top{0.0f};
+    KeyframeTrack<float> crop_bottom{0.0f};
+    KeyframeTrack<float> crop_feather{0.0f};
+    KeyframeTrack<float> speed{1.0f};
 
     [[nodiscard]] EvaluatedClipEffects evaluate(double clip_local_time) const noexcept;
     [[nodiscard]] KeyframeTrack<float>* param_by_name(std::string_view name) noexcept;
@@ -249,6 +267,13 @@ struct ClipLocation {
     size_t clip_index = 0;
 };
 
+struct TimelineMarker {
+    uint64_t id = 0;
+    double time = 0.0;
+    std::string label;
+    uint32_t color_rgba = 0xFF3B3BFF; // ImU32 ABGR (default red: R=255, G=59, B=59, A=255)
+};
+
 struct Project {
     std::string name = "Untitled";
     double fps = 60.0;
@@ -257,6 +282,7 @@ struct Project {
 
     std::vector<MediaItem> media_bin;
     std::vector<Track> tracks;
+    std::vector<TimelineMarker> markers;
 
     // Saved per-project timeline view state
     double saved_playhead = 0.0;
