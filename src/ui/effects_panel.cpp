@@ -204,23 +204,38 @@ bool draw_effects_panel(core::Project& project,
         }
 
         // -------------------------------------------------------------------
-        // Tab 3: Video Effects & Color Looks
+        // Tab 3: Video Effects & Color Looks (Adjustment Layers on top tracks)
         // -------------------------------------------------------------------
         if (ImGui::BeginTabItem("Video FX")) {
-            ImGui::TextDisabled("Drag onto any video/title clip (or click to apply to selected):");
+            ImGui::TextDisabled("Drag onto a Video track above your video (or click to add at playhead):");
             ImGui::Dummy(ImVec2(0.0f, 4.0f));
-            auto loc = tl_state.selected_clip.has_value()
-                           ? project.find_clip(*tl_state.selected_clip)
-                           : core::ClipLocation{};
-            const bool has_video_sel = (loc.clip && loc.track && loc.track->type == core::TrackType::Video);
 
-            auto fx_btn = [&](const char* name, uint8_t fx_id, auto apply_fn) {
+            auto fx_btn = [&](const char* name, const char* desc, uint8_t fx_id, const ImVec4& col, auto apply_fn) {
                 ImGui::PushID(name);
-                if (ImGui::Button(name, ImVec2(-1.0f, 28.0f)) && has_video_sel) {
+                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(col.x * 0.28f, col.y * 0.20f, col.z * 0.34f, 0.95f));
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(col.x * 0.44f, col.y * 0.32f, col.z * 0.54f, 1.0f));
+                if (ImGui::Button(name, ImVec2(-1.0f, 32.0f))) {
                     auto before = project.tracks;
-                    apply_fn(*loc.clip);
+                    const double start = std::max(0.0, tl_state.playhead);
+                    const double dur = 4.0;
+                    const core::TrackId tid = find_or_create_video_track_at(project, start, dur);
+                    core::Clip c{};
+                    c.id = project.next_id();
+                    c.track_id = tid;
+                    c.label = name;
+                    c.kind = core::ClipKind::AdjustmentLayer;
+                    c.timeline_start = start;
+                    c.in_point = 0.0;
+                    c.out_point = dur;
+                    apply_fn(c);
+                    tl_state.selected_clip = c.id;
+                    tl_state.second_selected_clip.reset();
+                    if (auto* tr = project.find_track(tid)) {
+                        tr->clips.push_back(std::move(c));
+                        tr->sort_clips();
+                    }
                     commands.execute(
-                        std::make_unique<core::ProjectSnapshotCommand>(std::string("Apply ") + name, before, project.tracks),
+                        std::make_unique<core::ProjectSnapshotCommand>(std::string("Add FX ") + name, before, project.tracks),
                         project);
                     changed = true;
                 }
@@ -230,23 +245,41 @@ bool draw_effects_panel(core::Project& project,
                     pl.sub_id = fx_id;
                     std::snprintf(pl.label, sizeof(pl.label), "%s", name);
                     ImGui::SetDragDropPayload("SPLICE_EFFECT_ITEM", &pl, sizeof(pl));
-                    ImGui::Text("[FX] %s — drop onto a video clip", name);
+                    ImGui::Text("[FX] %s (drop onto Video track above video)", name);
                     ImGui::EndDragDropSource();
                 }
+                ImGui::PopStyleColor(2);
+                ImGui::TextDisabled("  %s", desc);
+                ImGui::Dummy(ImVec2(0.0f, 3.0f));
                 ImGui::PopID();
             };
 
-            fx_btn("Soft Blur", 0, [](core::Clip& c) { c.blur_strength = 0.45f; });
-            fx_btn("Vignette", 1, [](core::Clip& c) { c.vignette_strength = 0.55f; c.vignette_radius = 0.65f; });
-            fx_btn("Black & White", 2, [](core::Clip& c) {
-                c.effects.saturation.set_default(0.0f);
-                c.effects.contrast.set_default(1.12f);
-            });
-            fx_btn("Vivid Color", 3, [](core::Clip& c) {
-                c.effects.saturation.set_default(1.35f);
-                c.effects.contrast.set_default(1.08f);
-            });
+            fx_btn("Soft Blur", "13-tap Gaussian-weighted blur over everything below", 0,
+                   ImVec4(0.75f, 0.45f, 0.95f, 1.0f),
+                   [](core::Clip& c) { c.blur_strength = 0.55f; });
+            fx_btn("Vignette", "Smooth radial edge darkening over video below", 1,
+                   ImVec4(0.85f, 0.40f, 0.72f, 1.0f),
+                   [](core::Clip& c) { c.vignette_strength = 0.65f; c.vignette_radius = 0.62f; });
+            fx_btn("Black & White", "Desaturate everything below with crisp contrast", 2,
+                   ImVec4(0.60f, 0.64f, 0.72f, 1.0f),
+                   [](core::Clip& c) {
+                       c.effects.saturation.set_default(0.0f);
+                       c.effects.contrast.set_default(1.12f);
+                   });
+            fx_btn("Vivid Color", "Boost saturation & contrast over video below", 3,
+                   ImVec4(0.95f, 0.55f, 0.35f, 1.0f),
+                   [](core::Clip& c) {
+                       c.effects.saturation.set_default(1.40f);
+                       c.effects.contrast.set_default(1.10f);
+                   });
+            fx_btn("Adjustment Layer", "Empty FX layer — dial in custom Blur/Vignette/Color", 4,
+                   ImVec4(0.45f, 0.72f, 0.95f, 1.0f),
+                   [](core::Clip&) {});
 
+            auto loc = tl_state.selected_clip.has_value()
+                           ? project.find_clip(*tl_state.selected_clip)
+                           : core::ClipLocation{};
+            const bool has_video_sel = (loc.clip && loc.track && loc.track->type == core::TrackType::Video);
             if (has_video_sel) {
                 ImGui::Dummy(ImVec2(0.0f, 4.0f));
                 if (ImGui::SmallButton("Reset Video FX")) {

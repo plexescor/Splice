@@ -25,7 +25,8 @@ void keyframe_controls(const char* id,
     auto* kt = clip.effects.param_by_name(param_name);
     if (!kt) return;
 
-    const bool has_key_here = (kt->find_keyframe(local_time, 0.02) != nullptr);
+    const auto* existing_kf = kt->find_keyframe(local_time, 0.02);
+    const bool has_key_here = (existing_kf != nullptr);
     const bool has_any_keys = !kt->empty();
 
     double prev_t = -1.0;
@@ -74,12 +75,19 @@ void keyframe_controls(const char* id,
 
     if (clicked) {
         if (has_key_here) {
+            const double exact_t = existing_kf ? existing_kf->time : local_time;
             commands.execute(
-                std::make_unique<core::RemoveKeyframeCommand>(clip.id, param_name, local_time),
+                std::make_unique<core::RemoveKeyframeCommand>(clip.id, param_name, exact_t),
                 project);
             if (linked_param_name) {
+                double linked_exact_t = exact_t;
+                if (const auto* lkt = clip.effects.param_by_name(linked_param_name)) {
+                    if (const auto* lkf = lkt->find_keyframe(local_time, 0.02)) {
+                        linked_exact_t = lkf->time;
+                    }
+                }
                 commands.execute(
-                    std::make_unique<core::RemoveKeyframeCommand>(clip.id, linked_param_name, local_time),
+                    std::make_unique<core::RemoveKeyframeCommand>(clip.id, linked_param_name, linked_exact_t),
                     project);
             }
         } else {
@@ -234,23 +242,23 @@ PropertiesPanelResult draw_properties_panel(core::Project& project,
     const double clip_dur = std::max(0.001, clip.duration());
     const double local_time = std::clamp(tl_state.playhead - clip.timeline_start, 0.0, clip_dur);
 
-    // Keep Inspector sliders in sync with the selected clip's actual saved properties
-    // whenever you switch between clips (Video / Title / Lower Third / Solid Color).
-    static core::ClipId last_inspected_clip = 0;
-    if (last_inspected_clip != clip.id) {
-        last_inspected_clip = clip.id;
-        const auto ev = clip.effects.evaluate(local_time);
-        tc.pos_x = ev.pos_x;
-        tc.pos_y = ev.pos_y;
-        tc.scale_x = ev.scale_x;
-        tc.scale_y = ev.scale_y;
-        rotation_deg = ev.rotation_deg;
-        tc.brightness = ev.brightness;
-        tc.contrast = ev.contrast;
-        tc.saturation = ev.saturation;
-        cp.opacity = ev.opacity;
-        cp.blend_mode = static_cast<uint32_t>(track.blend_mode);
-    }
+    // Always drive Inspector sliders directly from the SELECTED clip's own evaluated
+    // properties (never from the preview renderer's shared globals `tc`/`rotation_deg`/`cp`).
+    // This completely prevents values from reverting or fighting when the playhead sits at
+    // a split point or over a different clip than the one selected.
+    (void)tc;
+    (void)rotation_deg;
+    (void)cp;
+    auto ev = clip.effects.evaluate(local_time);
+    float ui_pos_x = ev.pos_x;
+    float ui_pos_y = ev.pos_y;
+    float ui_scale_x = ev.scale_x;
+    float ui_scale_y = ev.scale_y;
+    float ui_rot_deg = ev.rotation_deg;
+    float ui_brightness = ev.brightness;
+    float ui_contrast = ev.contrast;
+    float ui_saturation = ev.saturation;
+    float ui_opacity = ev.opacity;
 
     static bool link_zoom = true; // default: linked so scaling doesn't stretch!
 
@@ -264,9 +272,11 @@ PropertiesPanelResult draw_properties_panel(core::Project& project,
     ImGui::TextWrapped("%s", clip.label.c_str());
     ImGui::TextDisabled("Start %.2fs  •  Dur %.2fs  •  In %.2fs / Out %.2fs",
                         clip.timeline_start, clip.duration(), clip.in_point, clip.out_point);
-
+    if (ImGui::Checkbox("Enabled (D)", &clip.enabled)) {
+        res.params_changed = true;
+    }
     if (is_video) {
-        if (clip.kind != core::ClipKind::Media) {
+        if (clip.kind != core::ClipKind::Media && clip.kind != core::ClipKind::AdjustmentLayer) {
             ImGui::SeparatorText(clip.kind == core::ClipKind::SolidColor ? "Solid Color" : "Text / Title");
             if (clip.kind != core::ClipKind::SolidColor) {
                 char text_buf[256]{};
@@ -333,34 +343,34 @@ PropertiesPanelResult draw_properties_panel(core::Project& project,
         }
 
         if (link_zoom) {
-            float uniform = tc.scale_x;
+            float uniform = ui_scale_x;
             if (keyable_slider("Zoom", "scale_x", &uniform, 0.10f, 4.00f, "%.2fx",
                                project, commands, clip, tl_state, local_time, icons, "scale_y")) {
-                tc.scale_x = uniform;
-                tc.scale_y = uniform;
+                ui_scale_x = uniform;
+                ui_scale_y = uniform;
                 res.params_changed = true;
             }
         } else {
-            res.params_changed |= keyable_slider("Zoom X", "scale_x", &tc.scale_x, 0.10f, 4.00f, "%.2fx",
+            res.params_changed |= keyable_slider("Zoom X", "scale_x", &ui_scale_x, 0.10f, 4.00f, "%.2fx",
                                                  project, commands, clip, tl_state, local_time, icons);
-            res.params_changed |= keyable_slider("Zoom Y", "scale_y", &tc.scale_y, 0.10f, 4.00f, "%.2fx",
+            res.params_changed |= keyable_slider("Zoom Y", "scale_y", &ui_scale_y, 0.10f, 4.00f, "%.2fx",
                                                  project, commands, clip, tl_state, local_time, icons);
         }
 
-        res.params_changed |= keyable_slider("Position X", "pos_x", &tc.pos_x, -1920.0f, 1920.0f, "%.0f px",
+        res.params_changed |= keyable_slider("Position X", "pos_x", &ui_pos_x, -1920.0f, 1920.0f, "%.0f px",
                                              project, commands, clip, tl_state, local_time, icons);
-        res.params_changed |= keyable_slider("Position Y", "pos_y", &tc.pos_y, -1200.0f, 1200.0f, "%.0f px",
+        res.params_changed |= keyable_slider("Position Y", "pos_y", &ui_pos_y, -1200.0f, 1200.0f, "%.0f px",
                                              project, commands, clip, tl_state, local_time, icons);
-        res.params_changed |= keyable_slider("Rotation", "rotation_deg", &rotation_deg, -180.0f, 180.0f, "%.1f deg",
+        res.params_changed |= keyable_slider("Rotation", "rotation_deg", &ui_rot_deg, -180.0f, 180.0f, "%.1f deg",
                                              project, commands, clip, tl_state, local_time, icons);
 
         if (ImGui::SmallButton("Reset Transform")) {
             auto before = project.tracks;
-            tc.pos_x = 0.0f;
-            tc.pos_y = 0.0f;
-            tc.scale_x = 1.0f;
-            tc.scale_y = 1.0f;
-            rotation_deg = 0.0f;
+            ui_pos_x = 0.0f;
+            ui_pos_y = 0.0f;
+            ui_scale_x = 1.0f;
+            ui_scale_y = 1.0f;
+            ui_rot_deg = 0.0f;
             clip.effects.pos_x.set_default(0.0f);
             clip.effects.pos_y.set_default(0.0f);
             clip.effects.scale_x.set_default(1.0f);
@@ -373,17 +383,17 @@ PropertiesPanelResult draw_properties_panel(core::Project& project,
         }
 
         ImGui::SeparatorText("Color");
-        res.params_changed |= keyable_slider("Brightness", "brightness", &tc.brightness, -0.5f, 0.5f, "%.2f",
+        res.params_changed |= keyable_slider("Brightness", "brightness", &ui_brightness, -0.5f, 0.5f, "%.2f",
                                              project, commands, clip, tl_state, local_time, icons);
-        res.params_changed |= keyable_slider("Contrast", "contrast", &tc.contrast, 0.0f, 2.5f, "%.2f",
+        res.params_changed |= keyable_slider("Contrast", "contrast", &ui_contrast, 0.0f, 2.5f, "%.2f",
                                              project, commands, clip, tl_state, local_time, icons);
-        res.params_changed |= keyable_slider("Saturation", "saturation", &tc.saturation, 0.0f, 2.5f, "%.2f",
+        res.params_changed |= keyable_slider("Saturation", "saturation", &ui_saturation, 0.0f, 2.5f, "%.2f",
                                              project, commands, clip, tl_state, local_time, icons);
         if (ImGui::SmallButton("Reset Color")) {
             auto before = project.tracks;
-            tc.brightness = 0.0f;
-            tc.contrast = 1.0f;
-            tc.saturation = 1.0f;
+            ui_brightness = 0.0f;
+            ui_contrast = 1.0f;
+            ui_saturation = 1.0f;
             clip.effects.brightness.set_default(0.0f);
             clip.effects.contrast.set_default(1.0f);
             clip.effects.saturation.set_default(1.0f);
@@ -394,7 +404,7 @@ PropertiesPanelResult draw_properties_panel(core::Project& project,
         }
 
         ImGui::SeparatorText("Composite");
-        res.params_changed |= keyable_slider("Opacity", "opacity", &cp.opacity, 0.0f, 1.0f, "%.2f",
+        res.params_changed |= keyable_slider("Opacity", "opacity", &ui_opacity, 0.0f, 1.0f, "%.2f",
                                              project, commands, clip, tl_state, local_time, icons);
         const char* modes[] = {"Normal", "Add", "Multiply", "Screen"};
         int mode_idx = static_cast<int>(track.blend_mode);
@@ -442,6 +452,54 @@ PropertiesPanelResult draw_properties_panel(core::Project& project,
         res.params_changed |= precision_slider_float("Vignette", &clip.vignette_strength, 0.0f, 1.0f, "%.2f").changed;
         if (clip.vignette_strength > 0.0f) {
             res.params_changed |= precision_slider_float("Vignette Radius", &clip.vignette_radius, 0.2f, 1.0f, "%.2f").changed;
+        }
+
+        ImGui::SeparatorText("Crop");
+        res.params_changed |= precision_slider_float("Crop Left", &clip.crop_left, 0.0f, 0.49f, "%.2f").changed;
+        res.params_changed |= precision_slider_float("Crop Right", &clip.crop_right, 0.0f, 0.49f, "%.2f").changed;
+        res.params_changed |= precision_slider_float("Crop Top", &clip.crop_top, 0.0f, 0.49f, "%.2f").changed;
+        res.params_changed |= precision_slider_float("Crop Bottom", &clip.crop_bottom, 0.0f, 0.49f, "%.2f").changed;
+        res.params_changed |= precision_slider_float("Crop Feather", &clip.crop_feather, 0.0f, 0.20f, "%.3f").changed;
+        if (ImGui::SmallButton("Reset Crop")) {
+            auto before = project.tracks;
+            clip.crop_left = clip.crop_right = clip.crop_top = clip.crop_bottom = clip.crop_feather = 0.0f;
+            commands.execute(
+                std::make_unique<core::ProjectSnapshotCommand>("Reset Crop", before, project.tracks),
+                project);
+            res.params_changed = true;
+        }
+
+        ImGui::SeparatorText("Speed & Retiming");
+        const bool is_frozen = (std::abs(clip.speed) <= 1e-4f);
+        float sp_edit = clip.speed;
+        const auto sp_res = precision_slider_float(
+            "Speed", &sp_edit, -100.0f, 500.0f,
+            is_frozen ? "Freeze (0x)" : "%.2fx");
+        if (sp_res.changed) {
+            clip.speed = sp_edit;
+            res.params_changed = true;
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Hold Shift for 0.1x precision • Double-click to enter any custom speed");
+        }
+        if (ImGui::SmallButton("-1x")) { clip.speed = -1.0f; clip.reversed = false; res.params_changed = true; }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("0x")) { clip.speed = 0.0f; res.params_changed = true; }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("0.5x")) { clip.speed = 0.5f; res.params_changed = true; }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("1x")) { clip.speed = 1.0f; clip.reversed = false; res.params_changed = true; }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("2x")) { clip.speed = 2.0f; res.params_changed = true; }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("4x")) { clip.speed = 4.0f; res.params_changed = true; }
+        if (ImGui::Checkbox("Reverse", &clip.reversed)) {
+            res.params_changed = true;
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton(is_frozen ? "Unfreeze" : "Freeze Frame")) {
+            clip.speed = is_frozen ? 1.0f : 0.0f;
+            res.params_changed = true;
         }
 
         ImGui::Dummy(ImVec2(0.0f, 6.0f));

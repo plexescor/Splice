@@ -539,6 +539,82 @@ bool ComputePipeline::run_transform_color(const GpuFrame& src, const RenderTarge
     return ok;
 }
 
+bool ComputePipeline::run_adjust_layer(const RenderTarget& src, const RenderTarget& dst,
+                                       const TransformColorParams& params,
+                                       std::string* out_error) {
+    if (!is_valid() || !src.is_valid() || !dst.is_valid()) {
+        if (out_error) *out_error = "Invalid pipeline/src/dst for adjust layer";
+        return false;
+    }
+
+    VkDevice dev = vk_->device();
+    VkDescriptorSetAllocateInfo dsai{};
+    dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    dsai.descriptorPool = desc_pool_;
+    dsai.descriptorSetCount = 1;
+    dsai.pSetLayouts = &tc_set_layout_;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    vkAllocateDescriptorSets(dev, &dsai, &set);
+
+    VkDescriptorImageInfo di0{linear_sampler_, src.view(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkDescriptorImageInfo di1{linear_sampler_, src.view(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkDescriptorImageInfo di2{VK_NULL_HANDLE, dst.view(), VK_IMAGE_LAYOUT_GENERAL};
+
+    std::array<VkWriteDescriptorSet, 3> writes{};
+    writes[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 0, 0, 1,
+                 VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &di0, nullptr, nullptr};
+    writes[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 1, 0, 1,
+                 VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &di1, nullptr, nullptr};
+    writes[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 2, 0, 1,
+                 VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &di2, nullptr, nullptr};
+    vkUpdateDescriptorSets(dev, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
+
+    TransformColorParams pc = params;
+    pc.is_nv12 = 0u;
+    pc.pos_x = 0.0f;
+    pc.pos_y = 0.0f;
+    pc.scale_x = 1.0f;
+    pc.scale_y = 1.0f;
+    pc.rotation_rad = 0.0f;
+
+    const uint32_t gx = (dst.width() + 15) / 16;
+    const uint32_t gy = (dst.height() + 15) / 16;
+
+    const bool ok = vk_->execute_immediate([&](VkCommandBuffer cmd) {
+        transition_image(cmd, src.image(),
+                         VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                         VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        transition_image(cmd, dst.image(),
+                         VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                         0, VK_ACCESS_SHADER_WRITE_BIT,
+                         VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, tc_pipeline_);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, tc_pipeline_layout_,
+                                0, 1, &set, 0, nullptr);
+        vkCmdPushConstants(cmd, tc_pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT,
+                           0, sizeof(pc), &pc);
+        vkCmdDispatch(cmd, gx, gy, 1);
+
+        transition_image(cmd, src.image(),
+                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                         VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        transition_image(cmd, dst.image(),
+                         VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+                         VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT | VK_ACCESS_SHADER_READ_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    });
+
+    vkFreeDescriptorSets(dev, desc_pool_, 1, &set);
+    if (!ok && out_error) {
+        *out_error = "adjust_layer compute dispatch failed";
+    }
+    return ok;
+}
+
 bool ComputePipeline::run_composite(const RenderTarget& base, const RenderTarget& layer,
                                     const RenderTarget& dst, const CompositeParams& params,
                                     std::string* out_error) {

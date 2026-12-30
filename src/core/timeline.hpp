@@ -107,6 +107,7 @@ enum class ClipKind : uint8_t {
     Title = 1,
     LowerThird = 2,
     SolidColor = 3,
+    AdjustmentLayer = 4,
 };
 
 enum class TransitionKind : uint8_t {
@@ -166,12 +167,36 @@ struct Clip {
     float vignette_strength = 0.0f;  // 0..1
     float vignette_radius = 0.68f;   // 0.2..1.0
 
+    // Clip enable / retiming / crop
+    bool enabled = true;             // D toggles; disabled clips are grayed out & skipped
+    float speed = 1.0f;              // 0.0 = freeze frame, 0.1..8.0 = playback speed multiplier
+    bool reversed = false;           // true = plays backward from out_point to in_point
+    float crop_left = 0.0f;          // 0.0..0.49
+    float crop_right = 0.0f;         // 0.0..0.49
+    float crop_top = 0.0f;           // 0.0..0.49
+    float crop_bottom = 0.0f;        // 0.0..0.49
+    float crop_feather = 0.0f;       // 0.0..0.2
+
     [[nodiscard]] bool is_generator() const noexcept { return kind != ClipKind::Media; }
+    [[nodiscard]] bool is_adjustment_layer() const noexcept { return kind == ClipKind::AdjustmentLayer; }
 
     [[nodiscard]] double duration() const noexcept { return out_point - in_point; }
     [[nodiscard]] double timeline_end() const noexcept { return timeline_start + duration(); }
     [[nodiscard]] bool contains_time(double t) const noexcept {
         return t >= timeline_start && t < timeline_end();
+    }
+    [[nodiscard]] double source_time_at(double local_t) const noexcept {
+        const double dur = duration();
+        if (dur <= 1e-6) return in_point;
+        const double clamped = (local_t < 0.0) ? 0.0 : (local_t > dur ? dur : local_t);
+        const double eff_speed = reversed ? -static_cast<double>(speed) : static_cast<double>(speed);
+        if (eff_speed > -1e-4 && eff_speed < 1e-4) {
+            return in_point; // freeze frame
+        }
+        if (eff_speed < 0.0) {
+            return in_point + (dur - clamped) * (-eff_speed);
+        }
+        return in_point + clamped * eff_speed;
     }
     [[nodiscard]] float fade_multiplier(double local_t) const noexcept {
         const double dur = duration();

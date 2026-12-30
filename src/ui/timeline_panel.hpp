@@ -2,6 +2,7 @@
 
 #include <optional>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "core/commands.hpp"
 #include "core/timeline.hpp"
@@ -25,6 +26,13 @@ struct TimelineViewState {
     float video_pane_frac = 0.50f; // resizable divider ratio between Video (top) and Audio (bottom)
     std::optional<core::ClipId> selected_clip;
     std::optional<core::ClipId> second_selected_clip;
+    std::unordered_set<core::ClipId> selected_clips;
+
+    void clear_selection() noexcept {
+        selected_clip.reset();
+        second_selected_clip.reset();
+        selected_clips.clear();
+    }
     core::RippleScope ripple_scope = core::RippleScope::AllSyncedTracks;
     core::EditInsertMode insert_mode = core::EditInsertMode::Overwrite;
     bool playing = false;
@@ -50,6 +58,13 @@ bool action_delete(core::Project& project, core::CommandStack& commands, Timelin
 bool action_ripple_trim_left(core::Project& project, core::CommandStack& commands, TimelineViewState& state);
 bool action_ripple_trim_right(core::Project& project, core::CommandStack& commands, TimelineViewState& state);
 bool action_toggle_link(core::Project& project, core::CommandStack& commands, TimelineViewState& state);
+bool action_toggle_disable(core::Project& project, core::CommandStack& commands, TimelineViewState& state);
+bool action_copy_clips(const core::Project& project, const TimelineViewState& state);
+bool action_cut_clips(core::Project& project, core::CommandStack& commands, TimelineViewState& state);
+bool action_paste_clips(core::Project& project, core::CommandStack& commands, TimelineViewState& state);
+bool action_paste_attributes(core::Project& project, core::CommandStack& commands, TimelineViewState& state);
+bool action_duplicate_clips(core::Project& project, core::CommandStack& commands, TimelineViewState& state);
+bool action_select_all(const core::Project& project, TimelineViewState& state);
 bool action_insert_from_media(core::Project& project, core::CommandStack& commands,
                               TimelineViewState& state, core::MediaId media_id);
 

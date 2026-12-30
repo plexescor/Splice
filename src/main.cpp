@@ -426,6 +426,13 @@ int run_splice_app(const std::string& media_path, int max_frames) {
     splice::media::AsyncVideoDecoder async_decoder;
     std::unordered_map<std::string, splice::media::MediaDecoder> layer_decoders;
     std::unordered_map<std::string, double> layer_last_pts;
+    std::unordered_map<std::string, splice::core::ClipId> layer_last_clip_id;
+    std::unordered_map<std::string, splice::gfx::GpuFrame> layer_gpu_cache;
+    struct CachedGenFrame {
+        std::string sig;
+        splice::gfx::GpuFrame gpu;
+    };
+    std::unordered_map<splice::core::ClipId, CachedGenFrame> gen_gpu_cache;
     ImTextureID preview_tex_ring[2] = {ImTextureID_Invalid, ImTextureID_Invalid};
     ImTextureID preview_tex = ImTextureID_Invalid;
     uint32_t last_preview_slot = 0;
@@ -692,6 +699,9 @@ int run_splice_app(const std::string& media_path, int max_frames) {
         async_decoder.close();
         layer_decoders.clear();
         layer_last_pts.clear();
+        layer_last_clip_id.clear();
+        layer_gpu_cache.clear();
+        gen_gpu_cache.clear();
         src_frame.destroy();
         loaded_media_label = "(no media loaded)";
         last_decoded_src_time = -1.0;
@@ -882,7 +892,7 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                 continue;
             }
             for (const auto& c : it->clips) {
-                if (c.contains_time(t)) {
+                if (c.enabled && c.contains_time(t)) {
                     layers.push_back({&(*it), &c});
                     break;
                 }
@@ -897,7 +907,7 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                 continue;
             }
             for (const auto& c : track.clips) {
-                if (c.contains_time(t)) {
+                if (c.enabled && c.contains_time(t)) {
                     return &c;
                 }
             }
@@ -907,7 +917,8 @@ int run_splice_app(const std::string& media_path, int max_frames) {
 
     // Composites ALL active video layers bottom-to-top with each clip's keyframes,
     // fade multiplier, and track blend mode + opacity into `composited`.
-    auto compose_video_stack = [&](double t, bool force_seek, bool exact_seek) -> bool {
+    auto compose_video_stack = [&](double t, bool force_seek, bool exact_seek,
+                                   bool use_async_base = false) -> bool {
         const auto layers = find_active_video_clips(t);
         if (layers.empty()) {
             return false;
@@ -920,31 +931,90 @@ int run_splice_app(const std::string& media_path, int max_frames) {
             const double local_t = t - layer.clip->timeline_start;
             const double dur = std::max(1e-4, layer.clip->duration());
 
-            splice::gfx::GpuFrame layer_gpu;
+            const splice::gfx::GpuFrame* active_layer_gpu = nullptr;
             bool got_frame = false;
 
-            if (layer.clip->is_generator()) {
+            if (layer.clip->is_adjustment_layer()) {
+                // Adjustment Layer: apply Blur / Vignette / Color FX directly onto the
+                // already-composited frame below it, blended by layer opacity & fades.
+                if (!any_drawn || !composited.is_valid()) {
+                    continue;
+                }
+                const auto ev = layer.clip->effects.evaluate(local_t);
+                splice::gfx::TransformColorParams ltc{};
+                ltc.brightness = ev.brightness;
+                ltc.contrast = ev.contrast;
+                ltc.saturation = ev.saturation;
+                ltc.blur_strength = layer.clip->blur_strength;
+                ltc.vignette_strength = layer.clip->vignette_strength;
+                ltc.vignette_radius = layer.clip->vignette_radius;
+
+                const float eff_opacity = ev.opacity * layer.clip->fade_multiplier(local_t) * layer.track->opacity;
+                const uint32_t eff_blend = static_cast<uint32_t>(layer.track->blend_mode);
+
+                const splice::gfx::RenderTarget& cur_base = ((li % 2 == 1) ? comp_ping : composited);
+                const splice::gfx::RenderTarget& cur_dst = (li == n - 1) ? composited : ((li % 2 == 0) ? comp_ping : composited);
+
+                if (eff_blend == 0u && eff_opacity >= 0.999f) {
+                    // Fast path: full-opacity Normal FX layer -> 1 GPU pass instead of 2!
+                    compute.run_adjust_layer(cur_base, cur_dst, ltc, &err);
+                } else {
+                    splice::gfx::CompositeParams lcp{};
+                    lcp.opacity = eff_opacity;
+                    lcp.blend_mode = eff_blend;
+                    compute.run_adjust_layer(cur_base, transformed, ltc, &err);
+                    compute.run_composite(cur_base, transformed, cur_dst, lcp, &err);
+                }
+                any_drawn = true;
+                continue;
+            } else if (layer.clip->is_generator()) {
                 // Ensure we have a canvas size (default to project dimensions)
                 const uint32_t gw = composited.is_valid() ? composited.width()
                                                           : static_cast<uint32_t>(std::max(2, project.width));
                 const uint32_t gh = composited.is_valid() ? composited.height()
                                                           : static_cast<uint32_t>(std::max(2, project.height));
-                std::vector<uint8_t> gen_rgba;
-                if (font_registry.render_generator_rgba(*layer.clip, static_cast<int>(gw), static_cast<int>(gh), gen_rgba)) {
-                    AVFrame* af = av_frame_alloc();
-                    af->format = AV_PIX_FMT_RGBA;
-                    af->width = static_cast<int>(gw);
-                    af->height = static_cast<int>(gh);
-                    if (av_frame_get_buffer(af, 32) == 0) {
-                        for (uint32_t y = 0; y < gh; ++y) {
-                            std::memcpy(af->data[0] + static_cast<size_t>(y) * af->linesize[0],
-                                        gen_rgba.data() + static_cast<size_t>(y) * gw * 4,
-                                        static_cast<size_t>(gw) * 4);
+                const auto& tp = layer.clip->text_props;
+                char sig_buf[256]{};
+                std::snprintf(sig_buf, sizeof(sig_buf),
+                              "%d|%u|%u|%.1f|%d|%.3f,%.3f,%.3f,%.3f|%.3f,%.3f,%.3f,%.3f|%.3f,%.3f,%.3f,%.3f|",
+                              static_cast<int>(layer.clip->kind), gw, gh, tp.font_size,
+                              tp.bg_enabled ? 1 : 0,
+                              tp.color[0], tp.color[1], tp.color[2], tp.color[3],
+                              tp.bg_color[0], tp.bg_color[1], tp.bg_color[2], tp.bg_color[3],
+                              tp.accent_color[0], tp.accent_color[1], tp.accent_color[2], tp.accent_color[3]);
+                std::string sig = sig_buf;
+                sig += tp.font_name;
+                sig.push_back('|');
+                sig += tp.text;
+                sig.push_back('|');
+                sig += tp.subtitle;
+
+                auto& cached = gen_gpu_cache[layer.clip->id];
+                if (cached.sig == sig && cached.gpu.is_valid()) {
+                    active_layer_gpu = &cached.gpu;
+                    got_frame = true;
+                } else {
+                    std::vector<uint8_t> gen_rgba;
+                    if (font_registry.render_generator_rgba(*layer.clip, static_cast<int>(gw), static_cast<int>(gh), gen_rgba)) {
+                        AVFrame* af = av_frame_alloc();
+                        af->format = AV_PIX_FMT_RGBA;
+                        af->width = static_cast<int>(gw);
+                        af->height = static_cast<int>(gh);
+                        if (av_frame_get_buffer(af, 32) == 0) {
+                            for (uint32_t y = 0; y < gh; ++y) {
+                                std::memcpy(af->data[0] + static_cast<size_t>(y) * af->linesize[0],
+                                            gen_rgba.data() + static_cast<size_t>(y) * gw * 4,
+                                            static_cast<size_t>(gw) * 4);
+                            }
+                            VkResult vr = VK_SUCCESS;
+                            got_frame = cached.gpu.upload_cpu_frame_linear_mapped(vk, af, 0.0, &vr, &err);
+                            if (got_frame) {
+                                cached.sig = std::move(sig);
+                                active_layer_gpu = &cached.gpu;
+                            }
                         }
-                        VkResult vr = VK_SUCCESS;
-                        got_frame = layer_gpu.upload_cpu_frame_linear_mapped(vk, af, t, &vr, &err);
+                        av_frame_free(&af);
                     }
-                    av_frame_free(&af);
                 }
             } else {
                 const auto* media = project.find_media(layer.clip->media_id);
@@ -952,37 +1022,84 @@ int run_splice_app(const std::string& media_path, int max_frames) {
 
                 const double src_t = splice::core::is_still_image_path(media->path)
                                          ? 0.0
-                                         : (layer.clip->in_point + local_t);
-                // Use per-source decoder so stacked tracks from different files never collide.
-                auto& ldec = layer_decoders[media->path];
-                if (!ldec.is_open()) {
-                    if (!ldec.open(media->path, true)) continue;
-                    layer_last_pts[media->path] = -1.0;
-                }
-                const double prev_pts = layer_last_pts[media->path];
-                const double delta = src_t - prev_pts;
-                const bool seq_ok = !force_seek && prev_pts >= 0.0 && delta >= 0.0 && delta < 0.35;
-                if (!seq_ok) {
-                    ldec.seek_seconds(src_t, exact_seek, nullptr);
-                }
-                splice::media::DecodedFrameInfo info{};
-                if (ldec.decode_next_video_frame(scratch_av, &info, false)) {
-                    if (scratch_av->format == AV_PIX_FMT_VAAPI) {
-                        av_frame_unref(sw_transfer_av);
-                        if (av_hwframe_transfer_data(sw_transfer_av, scratch_av, 0) == 0) {
-                            VkResult vr = VK_SUCCESS;
-                            got_frame = layer_gpu.upload_cpu_frame_linear_mapped(vk, sw_transfer_av, info.pts_seconds, &vr, &err);
-                        }
-                        av_frame_unref(sw_transfer_av);
-                    } else {
-                        VkResult vr = VK_SUCCESS;
-                        got_frame = layer_gpu.upload_cpu_frame_linear_mapped(vk, scratch_av, info.pts_seconds, &vr, &err);
+                                         : layer.clip->source_time_at(local_t);
+                auto& lgpu = layer_gpu_cache[media->path];
+                bool decoded_new = false;
+
+                if (use_async_base && li == 0 && !settings.decode_on_main_thread) {
+                    // Reuse the background async_decoder for the base video layer so entering/leaving
+                    // Text or FX overlays never re-opens a decoder or blocks the UI thread on decode!
+                    const bool need_open = (!async_decoder.is_open() || async_decoder.path() != media->path);
+                    const bool clip_changed = (layer_last_clip_id[media->path] != layer.clip->id);
+                    if (need_open) {
+                        async_decoder.open(media->path, true);
+                        async_decoder.request_seek(src_t, true);
+                        active_video_path = media->path;
+                        layer_last_clip_id[media->path] = layer.clip->id;
+                    } else if (force_seek || clip_changed) {
+                        async_decoder.request_seek(src_t, exact_seek);
+                        layer_last_clip_id[media->path] = layer.clip->id;
                     }
-                    av_frame_unref(scratch_av);
-                    layer_last_pts[media->path] = info.pts_seconds;
+                    splice::media::DecodedFrameInfo info{};
+                    const double frame_tol = 1.0 / std::max(1.0, project.fps);
+                    const bool got_async = force_seek
+                                               ? async_decoder.try_pop_for_time(src_t, frame_tol, scratch_av, &info, true)
+                                               : async_decoder.try_pop_next(scratch_av, &info);
+                    if (got_async) {
+                        if (scratch_av->format == AV_PIX_FMT_VAAPI) {
+                            av_frame_unref(sw_transfer_av);
+                            if (av_hwframe_transfer_data(sw_transfer_av, scratch_av, 0) == 0) {
+                                VkResult vr = VK_SUCCESS;
+                                decoded_new = lgpu.upload_cpu_frame_linear_mapped(vk, sw_transfer_av, info.pts_seconds, &vr, &err);
+                            }
+                            av_frame_unref(sw_transfer_av);
+                        } else {
+                            VkResult vr = VK_SUCCESS;
+                            decoded_new = lgpu.upload_cpu_frame_linear_mapped(vk, scratch_av, info.pts_seconds, &vr, &err);
+                        }
+                        av_frame_unref(scratch_av);
+                        layer_last_pts[media->path] = info.pts_seconds;
+                    }
+                } else {
+                    // Use per-source decoder & persistent GPU frame buffer (avoids per-frame VMA alloc/free)
+                    auto& ldec = layer_decoders[media->path];
+                    if (!ldec.is_open()) {
+                        if (!ldec.open(media->path, true)) continue;
+                        layer_last_pts[media->path] = -1.0;
+                        layer_last_clip_id[media->path] = 0;
+                    }
+                    const double prev_pts = layer_last_pts[media->path];
+                    const double delta = src_t - prev_pts;
+                    const bool same_clip = (layer_last_clip_id[media->path] == layer.clip->id);
+                    const bool seq_ok = !force_seek && same_clip && prev_pts >= 0.0 && delta >= 0.0 && delta < 0.35;
+                    if (!seq_ok) {
+                        ldec.seek_seconds(src_t, exact_seek, nullptr);
+                        layer_last_clip_id[media->path] = layer.clip->id;
+                    }
+                    splice::media::DecodedFrameInfo info{};
+                    if (ldec.decode_next_video_frame(scratch_av, &info, false)) {
+                        if (scratch_av->format == AV_PIX_FMT_VAAPI) {
+                            av_frame_unref(sw_transfer_av);
+                            if (av_hwframe_transfer_data(sw_transfer_av, scratch_av, 0) == 0) {
+                                VkResult vr = VK_SUCCESS;
+                                decoded_new = lgpu.upload_cpu_frame_linear_mapped(vk, sw_transfer_av, info.pts_seconds, &vr, &err);
+                            }
+                            av_frame_unref(sw_transfer_av);
+                        } else {
+                            VkResult vr = VK_SUCCESS;
+                            decoded_new = lgpu.upload_cpu_frame_linear_mapped(vk, scratch_av, info.pts_seconds, &vr, &err);
+                        }
+                        av_frame_unref(scratch_av);
+                        layer_last_pts[media->path] = info.pts_seconds;
+                    }
+                }
+                got_frame = decoded_new || lgpu.is_valid();
+                if (got_frame && lgpu.is_valid()) {
+                    active_layer_gpu = &lgpu;
                 }
             }
-            if (!got_frame) continue;
+            if (!got_frame || !active_layer_gpu) continue;
+            const splice::gfx::GpuFrame& layer_gpu = *active_layer_gpu;
 
             if (!composited.is_valid() || composited.width() != layer_gpu.width() ||
                 composited.height() != layer_gpu.height()) {
@@ -1044,9 +1161,14 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                     ltc.brightness += (1.0f - p) * 0.9f;
                 }
             }
-            if (layer.clip->vignette_strength > 0.0f) {
-                ltc.contrast += layer.clip->vignette_strength * 0.08f;
-            }
+            ltc.blur_strength = layer.clip->blur_strength;
+            ltc.vignette_strength = layer.clip->vignette_strength;
+            ltc.vignette_radius = layer.clip->vignette_radius;
+            ltc.crop_left = layer.clip->crop_left;
+            ltc.crop_right = layer.clip->crop_right;
+            ltc.crop_top = layer.clip->crop_top;
+            ltc.crop_bottom = layer.clip->crop_bottom;
+            ltc.crop_feather = layer.clip->crop_feather;
 
             splice::gfx::CompositeParams lcp{};
             lcp.opacity = ev.opacity * layer.clip->fade_multiplier(local_t) * trans_mul * layer.track->opacity;
@@ -1067,7 +1189,7 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                 continue;
             }
             for (const auto& c : track.clips) {
-                if (c.contains_time(t)) {
+                if (c.enabled && c.contains_time(t)) {
                     return &c;
                 }
             }
@@ -1230,6 +1352,7 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                 if (any_audio_solo && !track.solo) continue;
                 bool track_had_clip = false;
                 for (const auto& c : track.clips) {
+                    if (!c.enabled) continue;
                     if (const auto* m = project.find_media(c.media_id)) {
                         audio_segs.push_back({m->path, c.audio_stream_index,
                                               c.timeline_start, c.in_point, c.out_point,
@@ -1377,11 +1500,14 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                     continue;
                 }
                 for (const auto& c : track.clips) {
-                    if (c.contains_time(tl_state.playhead)) {
-                        if (const auto* am = project.find_media(c.media_id)) {
-                            const double asrc_t = c.in_point + (tl_state.playhead - c.timeline_start);
-                            const float fade_g = c.fade_multiplier(tl_state.playhead - c.timeline_start);
-                            feeds.push_back({track.id, c.id, am->path, c.audio_stream_index, asrc_t, track.volume * fade_g});
+                    if (c.enabled && c.contains_time(tl_state.playhead)) {
+                        const double eff_sp = c.reversed ? -static_cast<double>(c.speed) : static_cast<double>(c.speed);
+                        if (std::abs(eff_sp) > 1e-4 && eff_sp > 0.0) {
+                            if (const auto* am = project.find_media(c.media_id)) {
+                                const double asrc_t = c.source_time_at(tl_state.playhead - c.timeline_start);
+                                const float fade_g = c.fade_multiplier(tl_state.playhead - c.timeline_start);
+                                feeds.push_back({track.id, c.id, am->path, c.audio_stream_index, asrc_t, track.volume * fade_g});
+                            }
                         }
                         break;
                     }
@@ -1438,10 +1564,14 @@ int run_splice_app(const std::string& media_path, int max_frames) {
             const auto& active_layers = cur_active_layers;
             if (active_layers.size() > 1 ||
                 (active_layers.size() == 1 && active_layers[0].clip->is_generator())) {
-                // Multi-track video stacking & generator clips (Title / Lower Third / Solid Color)
+                // Multi-track video stacking & generator clips (Title / Lower Third / Solid Color / FX).
+                // Pass use_async_base=true during live preview so the base video layer stays on
+                // async_decoder without stalling the UI thread or reopening a decoder on overlay cuts!
+                const bool need_base_seek = scrub_released || tl_state.playhead_scrubbed;
                 if (compose_video_stack(tl_state.playhead,
-                                        scrub_released || tl_state.playhead_scrubbed || layers_changed,
-                                        scrub_released || !tl_state.playing)) {
+                                        need_base_seek,
+                                        scrub_released || !tl_state.playing,
+                                        true)) {
                     compute.transition_for_sample(composited);
                     last_preview_slot = 2; // sentinel: display `composited`
                 }
@@ -1451,7 +1581,7 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                 if (const auto* vmedia = project.find_media(active->media_id)) {
                     const double src_t = splice::core::is_still_image_path(vmedia->path)
                                              ? 0.0
-                                             : (active->in_point + (tl_state.playhead - active->timeline_start));
+                                             : active->source_time_at(tl_state.playhead - active->timeline_start);
                     const bool path_changed = settings.decode_on_main_thread
                                                   ? (active_video_path != vmedia->path || !decoder.is_open())
                                                   : (!async_decoder.is_open() || async_decoder.path() != vmedia->path);
@@ -1524,10 +1654,13 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                         }
 
                         // Non-blocking pop from background decode thread ring buffer:
-                        // - After a seek/clip-cut: pop the matching target frame first so no stale
-                        //   frames from the previous clip appear, then resume 1:1 try_pop_next().
-                        // - During normal playback: pop sequentially (try_pop_next) for smooth 1-2-3-4 cadence.
-                        // - During scrub/hold: pop ONLY the 1 frame requested by seek, then freeze!
+                        // - Normal 1.0x playback: pop 1:1 with Wayland FIFO V-sync (try_pop_next).
+                        // - Custom speed / slow-mo / fast-forward / reverse / freeze: drive decode
+                        //   directly from active->source_time_at(local_t)!
+                        const double eff_speed = active->reversed
+                                                     ? -static_cast<double>(active->speed)
+                                                     : static_cast<double>(active->speed);
+                        const bool is_normal_1x = (std::abs(eff_speed - 1.0) <= 1e-3);
                         splice::media::DecodedFrameInfo dinfo{};
                         bool got_async = false;
                         if (await_scrub_frame) {
@@ -1536,9 +1669,31 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                                 await_scrub_frame = false;
                             }
                         } else if (tl_state.playing && !tl_state.playhead_scrubbed && !scrub_released) {
-                            // Lock 1:1 to Wayland FIFO V-sync: pop 1 decoded frame per present
-                            // without comparing against noisy dt (prevents 16.65 < 16.67 judder!).
-                            got_async = async_decoder.try_pop_next(scratch_av, &dinfo);
+                            if (is_normal_1x) {
+                                got_async = async_decoder.try_pop_next(scratch_av, &dinfo);
+                            } else if (std::abs(eff_speed) <= 1e-4) {
+                                // Freeze frame: hold the frame at in_point
+                                if (last_decoded_src_time < 0.0) {
+                                    async_decoder.request_seek(src_t, true);
+                                    await_scrub_frame = true;
+                                }
+                            } else if (eff_speed > 0.0 && eff_speed < 1.0) {
+                                // Slow motion: advance only when source time reaches next frame
+                                if (last_decoded_src_time < 0.0 || src_t >= last_decoded_src_time + frame_tol * 0.5) {
+                                    got_async = async_decoder.try_pop_for_time(src_t, frame_tol, scratch_av, &dinfo, false);
+                                }
+                            } else {
+                                // Fast-forward (>1x) or Reverse (<0x): seek/skip to exact target time
+                                const bool speed_seek_due = (now_ticks - last_scrub_seek_ns) >= 33'000'000ULL;
+                                const double delta_src = src_t - last_decoded_src_time;
+                                if (eff_speed > 1.0 && delta_src > 0.0 && delta_src < 0.5) {
+                                    got_async = async_decoder.try_pop_for_time(src_t, frame_tol, scratch_av, &dinfo, false);
+                                } else if (speed_seek_due) {
+                                    async_decoder.request_seek(src_t, false);
+                                    last_scrub_seek_ns = now_ticks;
+                                    await_scrub_frame = true;
+                                }
+                            }
                         }
                         if (got_async) {
                             if (import_decoded_frame(scratch_av, dinfo.pts_seconds)) {
@@ -1548,32 +1703,49 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                         }
                     }
 
-                    // Apply clip keyframes & fades
+                    // Always evaluate active clip's OWN transform/color/FX/fades so properties
+                    // edited on another selected clip (e.g. a Text layer) NEVER leak onto this clip!
                     const double local_t = tl_state.playhead - active->timeline_start;
-                    const bool has_kfs =
-                        !active->effects.pos_x.empty() || !active->effects.pos_y.empty() ||
-                        !active->effects.scale_x.empty() || !active->effects.scale_y.empty() ||
-                        !active->effects.rotation_deg.empty() || !active->effects.brightness.empty() ||
-                        !active->effects.contrast.empty() || !active->effects.saturation.empty() ||
-                        !active->effects.opacity.empty();
-                    const bool has_fades = (active->fade_in > 1e-6 || active->fade_out > 1e-6);
-                    if (has_kfs) {
-                        const auto ev = active->effects.evaluate(local_t);
-                        tc.pos_x = ev.pos_x;
-                        tc.pos_y = ev.pos_y;
-                        tc.scale_x = ev.scale_x;
-                        tc.scale_y = ev.scale_y;
-                        rotation_deg = ev.rotation_deg;
-                        tc.brightness = ev.brightness;
-                        tc.contrast = ev.contrast;
-                        tc.saturation = ev.saturation;
-                        cp.opacity = ev.opacity * active->fade_multiplier(local_t);
+                    const auto ev = active->effects.evaluate(local_t);
+                    const float new_rot = ev.rotation_deg;
+                    const float new_op = ev.opacity * active->fade_multiplier(local_t);
+                    const bool params_diff =
+                        (std::abs(tc.pos_x - ev.pos_x) > 1e-4f) ||
+                        (std::abs(tc.pos_y - ev.pos_y) > 1e-4f) ||
+                        (std::abs(tc.scale_x - ev.scale_x) > 1e-4f) ||
+                        (std::abs(tc.scale_y - ev.scale_y) > 1e-4f) ||
+                        (std::abs(rotation_deg - new_rot) > 1e-4f) ||
+                        (std::abs(tc.brightness - ev.brightness) > 1e-4f) ||
+                        (std::abs(tc.contrast - ev.contrast) > 1e-4f) ||
+                        (std::abs(tc.saturation - ev.saturation) > 1e-4f) ||
+                        (std::abs(tc.blur_strength - active->blur_strength) > 1e-4f) ||
+                        (std::abs(tc.vignette_strength - active->vignette_strength) > 1e-4f) ||
+                        (std::abs(tc.vignette_radius - active->vignette_radius) > 1e-4f) ||
+                        (std::abs(tc.crop_left - active->crop_left) > 1e-4f) ||
+                        (std::abs(tc.crop_right - active->crop_right) > 1e-4f) ||
+                        (std::abs(tc.crop_top - active->crop_top) > 1e-4f) ||
+                        (std::abs(tc.crop_bottom - active->crop_bottom) > 1e-4f) ||
+                        (std::abs(tc.crop_feather - active->crop_feather) > 1e-4f) ||
+                        (std::abs(cp.opacity - new_op) > 1e-4f);
+                    tc.pos_x = ev.pos_x;
+                    tc.pos_y = ev.pos_y;
+                    tc.scale_x = ev.scale_x;
+                    tc.scale_y = ev.scale_y;
+                    rotation_deg = new_rot;
+                    tc.brightness = ev.brightness;
+                    tc.contrast = ev.contrast;
+                    tc.saturation = ev.saturation;
+                    tc.blur_strength = active->blur_strength;
+                    tc.vignette_strength = active->vignette_strength;
+                    tc.vignette_radius = active->vignette_radius;
+                    tc.crop_left = active->crop_left;
+                    tc.crop_right = active->crop_right;
+                    tc.crop_top = active->crop_top;
+                    tc.crop_bottom = active->crop_bottom;
+                    tc.crop_feather = active->crop_feather;
+                    cp.opacity = new_op;
+                    if (params_diff) {
                         dirty = true;
-                    } else if (has_fades) {
-                        cp.opacity = active->fade_multiplier(local_t);
-                        dirty = true;
-                    } else {
-                        cp.opacity = active->effects.opacity.evaluate(local_t);
                     }
                 }
             }
@@ -2623,6 +2795,8 @@ int run_splice_app(const std::string& media_path, int max_frames) {
     vk.wait_idle();
     async_decoder.close();
     layer_decoders.clear();
+    layer_gpu_cache.clear();
+    gen_gpu_cache.clear();
     thumbs.shutdown();
     icons.shutdown();
     for (int s = 0; s < 2; ++s) {

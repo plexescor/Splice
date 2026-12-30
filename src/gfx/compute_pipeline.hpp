@@ -21,11 +21,19 @@ struct TransformColorParams {
     float contrast = 1.0f;
     float saturation = 1.0f;
     uint32_t is_nv12 = 1;
-    uint32_t pad0 = 0;
-    uint32_t pad1 = 0;
-    uint32_t pad2 = 0;
+    float blur_strength = 0.0f;
+    float vignette_strength = 0.0f;
+    float vignette_radius = 0.68f;
+    float crop_left = 0.0f;
+    float crop_right = 0.0f;
+    float crop_top = 0.0f;
+    float crop_bottom = 0.0f;
+    float crop_feather = 0.0f;
+    float pad_c0 = 0.0f;
+    float pad_c1 = 0.0f;
+    float pad_c2 = 0.0f;
 };
-static_assert(sizeof(TransformColorParams) == 48);
+static_assert(sizeof(TransformColorParams) == 80);
 
 enum class BlendMode : uint32_t {
     Normal = 0,
@@ -105,6 +113,12 @@ public:
     bool run_transform_color(const GpuFrame& src, const RenderTarget& dst,
                              const TransformColorParams& params,
                              std::string* out_error = nullptr);
+
+    // Applies blur / vignette / color FX from an existing RGBA8 RenderTarget -> dst RenderTarget
+    // (used for Adjustment Layer video FX clips stacked above video tracks).
+    bool run_adjust_layer(const RenderTarget& src, const RenderTarget& dst,
+                          const TransformColorParams& params,
+                          std::string* out_error = nullptr);
 
     // Blends layer onto base -> dst RenderTarget synchronously.
     bool run_composite(const RenderTarget& base, const RenderTarget& layer,

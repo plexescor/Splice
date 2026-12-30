@@ -145,7 +145,9 @@ bool save_project(const Project& project, const std::string& path, std::string* 
 
             if (c.kind != ClipKind::Media || c.transition_in != TransitionKind::None ||
                 c.transition_out != TransitionKind::None || c.blur_strength > 0.0f ||
-                c.vignette_strength > 0.0f) {
+                c.vignette_strength > 0.0f || !c.enabled || std::abs(c.speed - 1.0f) > 1e-4f ||
+                c.reversed || c.crop_left > 0.0f || c.crop_right > 0.0f ||
+                c.crop_top > 0.0f || c.crop_bottom > 0.0f || c.crop_feather > 0.0f) {
                 const auto& tp = c.text_props;
                 out << "CLIPEXT|"
                     << static_cast<int>(c.kind) << '|'
@@ -159,7 +161,10 @@ bool save_project(const Project& project, const std::string& path, std::string* 
                     << (tp.bg_enabled ? 1 : 0) << '|'
                     << static_cast<int>(c.transition_in) << '|' << c.transition_in_dur << '|'
                     << static_cast<int>(c.transition_out) << '|' << c.transition_out_dur << '|'
-                    << c.blur_strength << '|' << c.vignette_strength << '|' << c.vignette_radius << '\n';
+                    << c.blur_strength << '|' << c.vignette_strength << '|' << c.vignette_radius << '|'
+                    << (c.enabled ? 1 : 0) << '|' << c.speed << '|' << (c.reversed ? 1 : 0) << '|'
+                    << c.crop_left << '|' << c.crop_right << '|' << c.crop_top << '|'
+                    << c.crop_bottom << '|' << c.crop_feather << '\n';
             }
 
             write_keyframe_track(out, "pos_x", c.effects.pos_x);
@@ -250,7 +255,7 @@ bool load_project(const std::string& path, Project& out_project, std::string* ou
         } else if (f[0] == "CLIPEXT" && f.size() >= 25 &&
                    !proj.tracks.empty() && !proj.tracks.back().clips.empty()) {
             auto& c = proj.tracks.back().clips.back();
-            c.kind = static_cast<ClipKind>(std::clamp(std::stoi(f[1]), 0, 3));
+            c.kind = static_cast<ClipKind>(std::clamp(std::stoi(f[1]), 0, 4));
             c.text_props.text = unescape_field(f[2]);
             c.text_props.subtitle = unescape_field(f[3]);
             c.text_props.font_name = unescape_field(f[4]);
@@ -266,6 +271,18 @@ bool load_project(const std::string& path, Project& out_project, std::string* ou
             c.blur_strength = std::clamp(std::stof(f[23]), 0.0f, 1.0f);
             c.vignette_strength = std::clamp(std::stof(f[24]), 0.0f, 1.0f);
             if (f.size() >= 26) c.vignette_radius = std::clamp(std::stof(f[25]), 0.1f, 1.2f);
+            if (f.size() >= 29) {
+                c.enabled = (f[26] != "0");
+                c.speed = std::clamp(std::stof(f[27]), 0.0f, 8.0f);
+                c.reversed = (f[28] != "0");
+            }
+            if (f.size() >= 34) {
+                c.crop_left = std::clamp(std::stof(f[29]), 0.0f, 0.49f);
+                c.crop_right = std::clamp(std::stof(f[30]), 0.0f, 0.49f);
+                c.crop_top = std::clamp(std::stof(f[31]), 0.0f, 0.49f);
+                c.crop_bottom = std::clamp(std::stof(f[32]), 0.0f, 0.49f);
+                c.crop_feather = std::clamp(std::stof(f[33]), 0.0f, 0.25f);
+            }
         } else if (f[0] == "KFTRACK" && f.size() >= 3 &&
                    !proj.tracks.empty() && !proj.tracks.back().clips.empty()) {
             auto& c = proj.tracks.back().clips.back();
