@@ -170,6 +170,30 @@ MediaId Project::add_media(MediaItem item) {
     return id;
 }
 
+FolderId Project::add_folder(std::string name, FolderId parent_id, uint32_t color_rgba) {
+    MediaFolder f{};
+    f.id = next_id();
+    f.name = std::move(name);
+    f.parent_id = parent_id;
+    f.color_rgba = color_rgba;
+    media_folders.push_back(std::move(f));
+    return media_folders.back().id;
+}
+
+MediaFolder* Project::find_folder(FolderId id) noexcept {
+    for (auto& f : media_folders) {
+        if (f.id == id) return &f;
+    }
+    return nullptr;
+}
+
+const MediaFolder* Project::find_folder(FolderId id) const noexcept {
+    for (const auto& f : media_folders) {
+        if (f.id == id) return &f;
+    }
+    return nullptr;
+}
+
 TrackId Project::add_track(std::string name, TrackType type) {
     Track t{};
     t.id = next_id();

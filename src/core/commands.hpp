@@ -247,6 +247,27 @@ private:
     std::vector<TimelineMarker> after_;
 };
 
+// Atomic snapshot command for ANY Media Bin / virtual folder mutation
+// (create/rename/recolor/delete folder, move media into folder, remove media from bin).
+class MediaBinSnapshotCommand final : public Command {
+public:
+    MediaBinSnapshotCommand(std::string label,
+                            std::vector<MediaItem> before_media,
+                            std::vector<MediaFolder> before_folders,
+                            std::vector<MediaItem> after_media,
+                            std::vector<MediaFolder> after_folders);
+    bool execute(Project& project) override;
+    void undo(Project& project) override;
+    [[nodiscard]] std::string name() const override { return label_; }
+
+private:
+    std::string label_;
+    std::vector<MediaItem> before_media_;
+    std::vector<MediaFolder> before_folders_;
+    std::vector<MediaItem> after_media_;
+    std::vector<MediaFolder> after_folders_;
+};
+
 // Splits all clips under the given playhead atomically as one command.
 class SplitUnderPlayheadCommand final : public Command {
 public:

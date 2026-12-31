@@ -359,6 +359,11 @@ int run_splice_app(const std::string& media_path, int max_frames) {
     uint64_t last_scrub_seek_ns = 0;
     double last_scrub_target_sec = -1.0;
     bool was_scrubbing = false;
+    bool await_scrub_frame = false;
+    bool multi_await_scrub_frame = false;
+    splice::core::ClipId last_async_clip_id = 0;
+    uint64_t last_layer_sig = 0;
+    splice::core::FolderId active_media_folder_id = 0; // 0 = root of Media Bin
     splice::gfx::GpuFrame src_frame;
     const splice::gfx::GpuFrame* cached_preview_override = nullptr;
     splice::gfx::GpuFrame retired_src_frames[2];
@@ -632,6 +637,7 @@ int run_splice_app(const std::string& media_path, int max_frames) {
         const bool has_v = item.has_video;
         const int vw = item.width;
         const int vh = item.height;
+        item.folder_id = active_media_folder_id;
         const auto media_id = project.add_media(std::move(item));
 
         if (place_on_timeline) {
@@ -773,6 +779,15 @@ int run_splice_app(const std::string& media_path, int max_frames) {
         src_frame.destroy();
         loaded_media_label = "(no media loaded)";
         last_decoded_src_time = -1.0;
+        last_scrub_target_sec = -1.0;
+        last_scrub_seek_ns = 0;
+        was_scrubbing = false;
+        await_scrub_frame = false;
+        multi_await_scrub_frame = false;
+        last_async_clip_id = 0;
+        last_layer_sig = 0;
+        last_preview_slot = 0;
+        active_media_folder_id = 0;
         tl_state.playhead = 0.0;
         tl_state.playing = false;
         tl_state.selected_clip.reset();
@@ -1134,7 +1149,7 @@ int run_splice_app(const std::string& media_path, int max_frames) {
 
     // Composites ALL active video layers bottom-to-top with each clip's keyframes,
     // fade multiplier, and track blend mode + opacity into `composited`.
-    bool multi_await_scrub_frame = false;
+    // (multi_await_scrub_frame is declared above so reset_media_runtime_state() clears it)
     uint64_t multi_last_seek_ns = 0;
     double multi_last_seek_target = -1.0;
     std::unordered_map<splice::core::TrackId, bool> multi_await_partner;
@@ -2083,7 +2098,6 @@ int run_splice_app(const std::string& media_path, int max_frames) {
         const bool scrub_released = was_scrubbing && !tl_state.playhead_scrubbed;
         was_scrubbing = tl_state.playhead_scrubbed;
 
-        static uint64_t last_layer_sig = 0;
         const auto cur_active_layers = find_active_video_clips(tl_state.playhead);
         uint64_t cur_layer_sig = 1469598103934665603ULL;
         for (const auto& l : cur_active_layers) {
@@ -2101,7 +2115,8 @@ int run_splice_app(const std::string& media_path, int max_frames) {
         bool rendered_multi_layer_this_frame = false;
 
         if (tl_state.playing || tl_state.playhead_scrubbed || scrub_released ||
-            layers_changed || (dirty && !cur_active_layers.empty())) {
+            layers_changed || await_scrub_frame || multi_await_scrub_frame ||
+            (dirty && !cur_active_layers.empty())) {
             const auto& active_layers = cur_active_layers;
             if (cur_is_multi_layer) {
                 // Multi-track video stacking & generator clips (Title / Lower Third / Solid Color / FX).
@@ -2117,6 +2132,9 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                     last_preview_slot = 2; // sentinel: display `composited` (already transitioned in run_layer_stack!)
                     rendered_multi_layer_this_frame = true;
                     dirty = multi_await_scrub_frame;
+                } else {
+                    // Keep polling until the first decoded frame lands from the background worker.
+                    dirty = true;
                 }
             } else if (active_layers.size() == 1) {
                 multi_await_scrub_frame = false;
@@ -2174,7 +2192,6 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                     const bool scrub_throttle_ok = (now_ticks - last_scrub_seek_ns) >= 33'000'000ULL;
                     const bool scrub_target_moved = std::abs(src_t - last_scrub_target_sec) >= (frame_tol * 0.5);
 
-                    static bool await_scrub_frame = false;
                     if (settings.decode_on_main_thread) {
                         const bool frame_due = std::abs(src_t - last_decoded_src_time) >= (frame_tol * 0.5);
                         if (path_changed || scrub_released) {
@@ -2195,7 +2212,6 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                             }
                         }
                     } else {
-                        static splice::core::ClipId last_async_clip_id = 0;
                         const bool clip_changed = (active->id != last_async_clip_id);
                         const double drift_check = (last_decoded_src_time >= 0.0)
                                                        ? (src_t - last_decoded_src_time)
@@ -3045,15 +3061,223 @@ int run_splice_app(const std::string& media_path, int max_frames) {
         // Optional panels (hidden by default; toggle via View menu)
         if (show_media_bin) {
             if (ImGui::Begin("Media Bin", &show_media_bin)) {
+                // Keep active folder valid after undo/redo or project load
+                if (active_media_folder_id != 0 && !project.find_folder(active_media_folder_id)) {
+                    active_media_folder_id = 0;
+                }
+
+                static splice::core::FolderId ctx_folder_id = 0;
+                static splice::core::MediaId ctx_media_id = 0;
+                static splice::core::FolderId rename_folder_id = 0;
+                static char rename_folder_buf[128]{};
+                static bool open_rename_folder_popup = false;
+                static std::unordered_set<splice::core::MediaId> selected_media_ids;
+                static bool mb_marquee_active = false;
+                static ImVec2 mb_marquee_p0{};
+                static ImVec2 mb_marquee_p1{};
+
+                // Drop stale IDs after undo/redo or project load
+                for (auto it = selected_media_ids.begin(); it != selected_media_ids.end();) {
+                    if (!project.find_media(*it)) it = selected_media_ids.erase(it);
+                    else ++it;
+                }
+
+                auto create_folder_in_active = [&]() {
+                    auto before_m = project.media_bin;
+                    auto before_f = project.media_folders;
+                    int num = 1;
+                    for (const auto& fd : project.media_folders) {
+                        if (fd.parent_id == active_media_folder_id) ++num;
+                    }
+                    const auto new_fid = project.add_folder(
+                        "New Folder " + std::to_string(num), active_media_folder_id, 0xFF8C6B42u);
+                    cmd_stack.execute(
+                        std::make_unique<splice::core::MediaBinSnapshotCommand>(
+                            "New Folder", before_m, before_f, project.media_bin, project.media_folders),
+                        project);
+                    rename_folder_id = new_fid;
+                    if (auto* f = project.find_folder(new_fid)) {
+                        std::snprintf(rename_folder_buf, sizeof(rename_folder_buf), "%s", f->name.c_str());
+                    }
+                    open_rename_folder_popup = true;
+                };
+
+                auto move_media_to_folder = [&](splice::core::MediaId mid, splice::core::FolderId dst_fid) {
+                    auto before_m = project.media_bin;
+                    auto before_f = project.media_folders;
+                    std::unordered_set<splice::core::MediaId> targets;
+                    if (selected_media_ids.count(mid) > 0) {
+                        targets = selected_media_ids;
+                    } else {
+                        targets.insert(mid);
+                    }
+                    bool changed = false;
+                    for (auto& mi : project.media_bin) {
+                        if (targets.count(mi.id) > 0 && mi.folder_id != dst_fid) {
+                            mi.folder_id = dst_fid;
+                            changed = true;
+                        }
+                    }
+                    if (changed) {
+                        cmd_stack.execute(
+                            std::make_unique<splice::core::MediaBinSnapshotCommand>(
+                                targets.size() > 1 ? "Move Selected Media to Folder" : "Move Media to Folder",
+                                before_m, before_f, project.media_bin, project.media_folders),
+                            project);
+                    }
+                };
+
+                auto delete_virtual_folder = [&](splice::core::FolderId fid) {
+                    const auto* target = project.find_folder(fid);
+                    if (!target) return;
+                    const splice::core::FolderId parent_id = target->parent_id;
+                    auto before_m = project.media_bin;
+                    auto before_f = project.media_folders;
+                    // Collect folder and all descendant virtual folders
+                    std::unordered_set<splice::core::FolderId> dead;
+                    dead.insert(fid);
+                    bool grew = true;
+                    while (grew) {
+                        grew = false;
+                        for (const auto& f : project.media_folders) {
+                            if (dead.count(f.parent_id) > 0 && dead.insert(f.id).second) {
+                                grew = true;
+                            }
+                        }
+                    }
+                    // Move media items inside deleted virtual folder(s) up to parent (never delete from disk!)
+                    for (auto& mi : project.media_bin) {
+                        if (dead.count(mi.folder_id) > 0) {
+                            mi.folder_id = parent_id;
+                        }
+                    }
+                    std::erase_if(project.media_folders, [&](const splice::core::MediaFolder& f) {
+                        return dead.count(f.id) > 0;
+                    });
+                    if (dead.count(active_media_folder_id) > 0) {
+                        active_media_folder_id = parent_id;
+                    }
+                    cmd_stack.execute(
+                        std::make_unique<splice::core::MediaBinSnapshotCommand>(
+                            "Delete Folder", before_m, before_f, project.media_bin, project.media_folders),
+                        project);
+                };
+
+                auto remove_media_from_bin = [&](splice::core::MediaId mid) {
+                    auto before_m = project.media_bin;
+                    auto before_f = project.media_folders;
+                    std::unordered_set<splice::core::MediaId> targets;
+                    if (selected_media_ids.count(mid) > 0) {
+                        targets = selected_media_ids;
+                    } else {
+                        targets.insert(mid);
+                    }
+                    const size_t old_sz = project.media_bin.size();
+                    std::erase_if(project.media_bin, [&](const splice::core::MediaItem& mi) {
+                        return targets.count(mi.id) > 0;
+                    });
+                    if (project.media_bin.size() != old_sz) {
+                        for (const auto rid : targets) selected_media_ids.erase(rid);
+                        cmd_stack.execute(
+                            std::make_unique<splice::core::MediaBinSnapshotCommand>(
+                                targets.size() > 1 ? "Remove Selected Media from Bin" : "Remove Media from Bin",
+                                before_m, before_f, project.media_bin, project.media_folders),
+                            project);
+                    }
+                };
+
                 if (ImGui::Button("Import Media... (Ctrl+O)")) {
                     open_import_dialog();
                 }
+                splice::ui::hover_tooltip("Import video, audio, or image files into the current folder (Ctrl+O)");
                 ImGui::SameLine();
-                ImGui::TextDisabled("Drag clips onto Timeline");
+                if (ImGui::Button("+ Folder")) {
+                    create_folder_in_active();
+                }
+                splice::ui::hover_tooltip("Create a virtual folder inside the current Media Bin view");
+                ImGui::SameLine();
+                ImGui::TextDisabled("Drag clips onto Timeline or Folders");
+
+                // Folder breadcrumb bar (each crumb is also a drop target to move items up/out)
+                std::vector<splice::core::FolderId> crumbs;
+                for (splice::core::FolderId cur = active_media_folder_id; cur != 0;) {
+                    const auto* f = project.find_folder(cur);
+                    if (!f) break;
+                    crumbs.push_back(cur);
+                    cur = f->parent_id;
+                }
+                std::reverse(crumbs.begin(), crumbs.end());
+
+                if (ImGui::SmallButton("Root")) {
+                    active_media_folder_id = 0;
+                }
+                if (ImGui::BeginDragDropTarget()) {
+                    if (const ImGuiPayload* pl = ImGui::AcceptDragDropPayload("SPLICE_MEDIA_ID")) {
+                        if (pl->DataSize == sizeof(splice::core::MediaId)) {
+                            move_media_to_folder(*static_cast<const splice::core::MediaId*>(pl->Data), 0);
+                        }
+                    }
+                    ImGui::EndDragDropTarget();
+                }
+                splice::ui::hover_tooltip("Root Media Bin folder (drop media here to move to Root)");
+                for (const auto cid : crumbs) {
+                    const auto* f = project.find_folder(cid);
+                    if (!f) continue;
+                    ImGui::SameLine(0.0f, 4.0f);
+                    ImGui::TextDisabled(">");
+                    ImGui::SameLine(0.0f, 4.0f);
+                    ImGui::PushID(static_cast<int>(cid + 0x100000));
+                    if (ImGui::SmallButton(f->name.c_str())) {
+                        active_media_folder_id = cid;
+                    }
+                    if (ImGui::BeginDragDropTarget()) {
+                        if (const ImGuiPayload* pl = ImGui::AcceptDragDropPayload("SPLICE_MEDIA_ID")) {
+                            if (pl->DataSize == sizeof(splice::core::MediaId)) {
+                                move_media_to_folder(*static_cast<const splice::core::MediaId*>(pl->Data), cid);
+                            }
+                        }
+                        ImGui::EndDragDropTarget();
+                    }
+                    splice::ui::hover_tooltip("Drop media here to move into this folder");
+                    ImGui::PopID();
+                }
                 ImGui::Separator();
 
-                if (project.media_bin.empty()) {
-                    ImGui::TextDisabled("No media imported. Click Import Media or drop files onto the window.");
+                // Collect child folders and media items inside active_media_folder_id
+                std::vector<const splice::core::MediaFolder*> visible_folders;
+                for (const auto& fd : project.media_folders) {
+                    if (fd.parent_id == active_media_folder_id) visible_folders.push_back(&fd);
+                }
+                std::vector<const splice::core::MediaItem*> visible_media;
+                for (const auto& mi : project.media_bin) {
+                    if (mi.folder_id == active_media_folder_id) visible_media.push_back(&mi);
+                }
+
+                // Right-click on empty Media Bin area
+                if (ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByPopup) &&
+                    !ImGui::IsAnyItemHovered() && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
+                    ImGui::OpenPopup("##media_bin_empty_ctx");
+                }
+                if (ImGui::BeginPopup("##media_bin_empty_ctx")) {
+                    if (ImGui::MenuItem("New Folder")) {
+                        create_folder_in_active();
+                    }
+                    if (ImGui::MenuItem("Import Media...", "Ctrl+O")) {
+                        open_import_dialog();
+                    }
+                    if (active_media_folder_id != 0) {
+                        ImGui::Separator();
+                        if (ImGui::MenuItem("Back to Root")) {
+                            active_media_folder_id = 0;
+                        }
+                    }
+                    ImGui::EndPopup();
+                }
+
+                if (visible_folders.empty() && visible_media.empty()) {
+                    ImGui::TextDisabled(active_media_folder_id == 0
+                                            ? "No media imported. Click Import Media, + Folder, or drop files onto the window."
+                                            : "Empty folder. Drag items here or drop files onto the window.");
                 } else {
                     const float avail_w = ImGui::GetContentRegionAvail().x;
                     const float gap = 8.0f;
@@ -3062,9 +3286,143 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                     const float card_h = thumb_h + 34.0f;
                     const int cols = std::max(1, static_cast<int>((avail_w + gap) / (card_w + gap)));
                     ImDrawList* dl = ImGui::GetWindowDrawList();
+                    struct MediaCardRect {
+                        splice::core::MediaId id = 0;
+                        ImVec2 p0{};
+                        ImVec2 p1{};
+                    };
+                    std::vector<MediaCardRect> media_card_rects;
+                    media_card_rects.reserve(visible_media.size());
 
                     int col = 0;
-                    for (const auto& m : project.media_bin) {
+                    // Draw virtual folder cards first
+                    for (const auto* fd : visible_folders) {
+                        if (col > 0) ImGui::SameLine(0.0f, gap);
+                        ImGui::PushID(static_cast<int>(fd->id + 0x200000));
+
+                        const ImVec2 p0 = ImGui::GetCursorScreenPos();
+                        const ImVec2 p1(p0.x + card_w, p0.y + card_h);
+                        const ImVec2 t1(p1.x, p0.y + thumb_h);
+
+                        ImGui::InvisibleButton("##folder_card", ImVec2(card_w, card_h));
+                        const bool hov = ImGui::IsItemHovered();
+
+                        const ImVec4 fc = ImGui::ColorConvertU32ToFloat4(fd->color_rgba);
+                        const ImU32 fill_col = ImGui::ColorConvertFloat4ToU32(
+                            ImVec4(fc.x * 0.42f, fc.y * 0.42f, fc.z * 0.42f, 1.0f));
+                        const ImU32 tab_col = ImGui::ColorConvertFloat4ToU32(
+                            ImVec4(fc.x * 0.85f, fc.y * 0.85f, fc.z * 0.85f, 1.0f));
+                        const ImU32 border_col = hov ? IM_COL32(255, 255, 255, 255)
+                                                     : ImGui::ColorConvertFloat4ToU32(fc);
+
+                        dl->AddRectFilled(p0, p1,
+                                          hov ? IM_COL32(34, 42, 54, 255) : IM_COL32(22, 27, 35, 255),
+                                          6.0f);
+                        // Folder silhouette inside thumbnail area
+                        const float fx0 = p0.x + 18.0f;
+                        const float fx1 = p1.x - 18.0f;
+                        const float fy0 = p0.y + 18.0f;
+                        const float fy1 = t1.y - 10.0f;
+                        dl->AddRectFilled(ImVec2(fx0, fy0), ImVec2(fx0 + 38.0f, fy0 + 12.0f), tab_col, 3.0f);
+                        dl->AddRectFilled(ImVec2(fx0, fy0 + 8.0f), ImVec2(fx1, fy1), fill_col, 5.0f);
+                        dl->AddRect(ImVec2(fx0, fy0 + 8.0f), ImVec2(fx1, fy1), border_col, 5.0f, 0, 1.6f);
+
+                        // Item count badge
+                        int count = 0;
+                        for (const auto& mi : project.media_bin) if (mi.folder_id == fd->id) ++count;
+                        for (const auto& sf : project.media_folders) if (sf.parent_id == fd->id) ++count;
+                        char cnt_buf[24]{};
+                        std::snprintf(cnt_buf, sizeof(cnt_buf), "%d item%s", count, count == 1 ? "" : "s");
+                        const ImVec2 csz = ImGui::CalcTextSize(cnt_buf);
+                        dl->AddText(ImVec2((fx0 + fx1 - csz.x) * 0.5f, (fy0 + 8.0f + fy1 - csz.y) * 0.5f),
+                                    IM_COL32(238, 242, 248, 240), cnt_buf);
+
+                        // Folder name
+                        dl->PushClipRect(ImVec2(p0.x + 6.0f, t1.y + 4.0f),
+                                         ImVec2(p1.x - 6.0f, p1.y - 4.0f), true);
+                        dl->AddText(ImVec2(p0.x + 6.0f, t1.y + 7.0f),
+                                    IM_COL32(226, 232, 240, 255), fd->name.c_str());
+                        dl->PopClipRect();
+
+                        dl->AddRect(p0, p1, border_col, 6.0f, 0, hov ? 2.0f : 1.1f);
+
+                        // Drop target: drag existing media cards into this folder!
+                        if (ImGui::BeginDragDropTarget()) {
+                            if (const ImGuiPayload* pl = ImGui::AcceptDragDropPayload("SPLICE_MEDIA_ID")) {
+                                if (pl->DataSize == sizeof(splice::core::MediaId)) {
+                                    move_media_to_folder(*static_cast<const splice::core::MediaId*>(pl->Data), fd->id);
+                                }
+                            }
+                            ImGui::EndDragDropTarget();
+                        }
+
+                        if (hov && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+                            active_media_folder_id = fd->id;
+                        } else if (hov && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
+                            ctx_folder_id = fd->id;
+                            ImGui::OpenPopup("##folder_ctx_menu");
+                        } else if (hov && splice::ui::tooltips_enabled()) {
+                            ImGui::SetTooltip("%s (%s)\nDouble-click to open  •  Drop clips here  •  Right-click to rename/recolor/delete",
+                                              fd->name.c_str(), cnt_buf);
+                        }
+
+                        if (ImGui::BeginPopup("##folder_ctx_menu")) {
+                            if (auto* fmut = project.find_folder(ctx_folder_id)) {
+                                if (ImGui::MenuItem("Open Folder")) {
+                                    active_media_folder_id = fmut->id;
+                                }
+                                if (ImGui::MenuItem("Rename...")) {
+                                    rename_folder_id = fmut->id;
+                                    std::snprintf(rename_folder_buf, sizeof(rename_folder_buf), "%s", fmut->name.c_str());
+                                    open_rename_folder_popup = true;
+                                }
+                                if (ImGui::BeginMenu("Color")) {
+                                    static constexpr uint32_t kFolderColors[10] = {
+                                        0xFF8C6B42u, 0xFFE29A3Au, 0xFF52B8CCu, 0xFF59C734u, 0xFF5A5AF0u,
+                                        0xFFE048B8u, 0xFF5288F0u, 0xFF42D0A0u, 0xFFF0D042u, 0xFF98A3B4u,
+                                    };
+                                    for (int ci = 0; ci < 10; ++ci) {
+                                        if (ci % 5 != 0) ImGui::SameLine(0.0f, 4.0f);
+                                        ImGui::PushID(ci);
+                                        const ImVec4 c4 = ImGui::ColorConvertU32ToFloat4(kFolderColors[ci]);
+                                        if (ImGui::ColorButton("##fc", c4, ImGuiColorEditFlags_NoTooltip, ImVec2(22.0f, 22.0f))) {
+                                            auto bm = project.media_bin;
+                                            auto bf = project.media_folders;
+                                            fmut->color_rgba = kFolderColors[ci];
+                                            cmd_stack.execute(
+                                                std::make_unique<splice::core::MediaBinSnapshotCommand>(
+                                                    "Recolor Folder", bm, bf, project.media_bin, project.media_folders),
+                                                project);
+                                        }
+                                        ImGui::PopID();
+                                    }
+                                    ImGui::Separator();
+                                    ImVec4 custom = ImGui::ColorConvertU32ToFloat4(fmut->color_rgba);
+                                    if (ImGui::ColorEdit4("Custom##fcol", &custom.x, ImGuiColorEditFlags_NoInputs)) {
+                                        auto bm = project.media_bin;
+                                        auto bf = project.media_folders;
+                                        fmut->color_rgba = ImGui::ColorConvertFloat4ToU32(custom);
+                                        cmd_stack.execute(
+                                            std::make_unique<splice::core::MediaBinSnapshotCommand>(
+                                                "Recolor Folder", bm, bf, project.media_bin, project.media_folders),
+                                            project);
+                                    }
+                                    ImGui::EndMenu();
+                                }
+                                ImGui::Separator();
+                                if (ImGui::MenuItem("Delete Folder (keep files on disk)")) {
+                                    delete_virtual_folder(fmut->id);
+                                }
+                            }
+                            ImGui::EndPopup();
+                        }
+
+                        ImGui::PopID();
+                        col = (col + 1) % cols;
+                    }
+
+                    for (const auto* mp : visible_media) {
+                        const auto& m = *mp;
                         if (col > 0) ImGui::SameLine(0.0f, gap);
                         ImGui::PushID(static_cast<int>(m.id));
 
@@ -3075,10 +3433,23 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                         ImGui::InvisibleButton("##media_card", ImVec2(card_w, card_h));
                         const bool hov = ImGui::IsItemHovered();
                         const bool active = ImGui::IsItemActive();
+                        const bool is_sel = (selected_media_ids.count(m.id) > 0);
+                        media_card_rects.push_back({m.id, p0, p1});
+
+                        if (hov && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+                            if (ImGui::GetIO().KeyShift) {
+                                if (is_sel) selected_media_ids.erase(m.id);
+                                else selected_media_ids.insert(m.id);
+                            } else if (!is_sel) {
+                                selected_media_ids.clear();
+                                selected_media_ids.insert(m.id);
+                            }
+                        }
 
                         // Card frame
                         dl->AddRectFilled(p0, p1,
-                                          hov ? IM_COL32(34, 42, 54, 255) : IM_COL32(22, 27, 35, 255),
+                                          is_sel ? IM_COL32(30, 56, 70, 255)
+                                                 : (hov ? IM_COL32(34, 42, 54, 255) : IM_COL32(22, 27, 35, 255)),
                                           6.0f);
 
                         // Thumbnail or audio-only graphic
@@ -3144,24 +3515,29 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                                     IM_COL32(226, 232, 240, 255), m.name.c_str());
                         dl->PopClipRect();
 
-                        // Crisp border (cyan on hover/drag)
+                        // Crisp border (white/cyan when selected, cyan on hover/drag)
                         dl->AddRect(p0, p1,
-                                    (hov || active) ? IM_COL32(62, 184, 204, 255)
-                                                    : IM_COL32(48, 58, 74, 255),
-                                    6.0f, 0, hov ? 1.8f : 1.0f);
+                                    is_sel ? IM_COL32(255, 255, 255, 255)
+                                           : ((hov || active) ? IM_COL32(62, 184, 204, 255)
+                                                              : IM_COL32(48, 58, 74, 255)),
+                                    6.0f, 0, is_sel ? 2.2f : (hov ? 1.8f : 1.0f));
 
-                        // Drag source -> Timeline drop target
+                        // Drag source -> Timeline drop target (or Folder drop target for bulk move!)
                         if (ImGui::BeginDragDropSource(ImGuiDragDropFlags_SourceAllowNullID)) {
                             const splice::core::MediaId payload_id = m.id;
                             ImGui::SetDragDropPayload("SPLICE_MEDIA_ID", &payload_id, sizeof(payload_id));
-                            if (m.has_video) {
-                                const double preview_t = is_img ? 0.0 : std::max(0.0, m.duration * 0.12);
-                                const ImTextureID ptex = thumbs.get_or_request(m.path, preview_t);
-                                if (ptex != ImTextureID_Invalid) {
-                                    ImGui::Image(ptex, ImVec2(96.0f, 54.0f));
+                            if (selected_media_ids.count(m.id) > 0 && selected_media_ids.size() > 1) {
+                                ImGui::Text("Moving %zu selected items", selected_media_ids.size());
+                            } else {
+                                if (m.has_video) {
+                                    const double preview_t = is_img ? 0.0 : std::max(0.0, m.duration * 0.12);
+                                    const ImTextureID ptex = thumbs.get_or_request(m.path, preview_t);
+                                    if (ptex != ImTextureID_Invalid) {
+                                        ImGui::Image(ptex, ImVec2(96.0f, 54.0f));
+                                    }
                                 }
+                                ImGui::Text("%s (%s)", m.name.c_str(), dur_buf);
                             }
-                            ImGui::Text("%s (%s)", m.name.c_str(), dur_buf);
                             ImGui::EndDragDropSource();
                         }
 
@@ -3199,14 +3575,142 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                                         target_at, std::move(ac), tl_state.insert_mode),
                                     project);
                             }
-                        } else if (hov) {
-                            ImGui::SetTooltip("%s\n%dx%d • %.2fs • %s\nDouble-click or drag to Timeline",
+                        } else if (hov && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
+                            ctx_media_id = m.id;
+                            if (selected_media_ids.count(m.id) == 0) {
+                                selected_media_ids.clear();
+                                selected_media_ids.insert(m.id);
+                            }
+                            ImGui::OpenPopup("##media_ctx_menu");
+                        } else if (hov && splice::ui::tooltips_enabled()) {
+                            ImGui::SetTooltip("%s\n%dx%d • %.2fs • %s\nShift+Click or drag box to multi-select  •  Double-click/drag to Timeline  •  Right-click for options",
                                               m.name.c_str(), m.width, m.height, m.duration, badge);
+                        }
+
+                        if (ImGui::BeginPopup("##media_ctx_menu")) {
+                            if (const auto* cm = project.find_media(ctx_media_id)) {
+                                if (ImGui::MenuItem("Add to Timeline at Playhead")) {
+                                    if (cm->has_video) {
+                                        splice::ui::action_insert_from_media(project, cmd_stack, tl_state, cm->id);
+                                    } else if (cm->has_audio) {
+                                        splice::core::TrackId target_at = 0;
+                                        for (const auto& tr : project.tracks) {
+                                            if (tr.type == splice::core::TrackType::Audio && !tr.locked) {
+                                                target_at = tr.id;
+                                                break;
+                                            }
+                                        }
+                                        if (target_at != 0) {
+                                            splice::core::Clip ac{project.next_id(), cm->id, target_at, cm->name,
+                                                                  tl_state.playhead, 0.0, cm->duration,
+                                                                  std::nullopt, {}};
+                                            tl_state.selected_clip = ac.id;
+                                            cmd_stack.execute(
+                                                std::make_unique<splice::core::InsertClipCommand>(
+                                                    target_at, std::move(ac), tl_state.insert_mode),
+                                                project);
+                                        }
+                                    }
+                                }
+                                const size_t sel_n = (selected_media_ids.count(cm->id) > 0) ? selected_media_ids.size() : 1;
+                                const std::string move_lbl = (sel_n > 1)
+                                                                 ? ("Move " + std::to_string(sel_n) + " Selected to Folder")
+                                                                 : "Move to Folder";
+                                if (ImGui::BeginMenu(move_lbl.c_str())) {
+                                    if (ImGui::MenuItem("Root", nullptr, cm->folder_id == 0)) {
+                                        move_media_to_folder(cm->id, 0);
+                                    }
+                                    for (const auto& fd : project.media_folders) {
+                                        if (ImGui::MenuItem(fd.name.c_str(), nullptr, cm->folder_id == fd.id)) {
+                                            move_media_to_folder(cm->id, fd.id);
+                                        }
+                                    }
+                                    ImGui::EndMenu();
+                                }
+                                ImGui::Separator();
+                                const std::string rem_lbl = (sel_n > 1)
+                                                                ? ("Remove " + std::to_string(sel_n) + " Selected from Media Bin (keep files on disk)")
+                                                                : "Remove from Media Bin (keep file on disk)";
+                                if (ImGui::MenuItem(rem_lbl.c_str())) {
+                                    remove_media_from_bin(cm->id);
+                                }
+                            }
+                            ImGui::EndPopup();
                         }
 
                         ImGui::PopID();
                         col = (col + 1) % cols;
                     }
+
+                    // Click/drag empty Media Bin space to deselect or draw marquee selection box
+                    if (ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) &&
+                        !ImGui::IsAnyItemHovered() && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+                        if (!ImGui::GetIO().KeyShift) {
+                            selected_media_ids.clear();
+                        }
+                        mb_marquee_active = true;
+                        mb_marquee_p0 = ImGui::GetIO().MousePos;
+                        mb_marquee_p1 = mb_marquee_p0;
+                    }
+                    if (mb_marquee_active) {
+                        if (ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+                            mb_marquee_p1 = ImGui::GetIO().MousePos;
+                            const ImVec2 rmin(std::min(mb_marquee_p0.x, mb_marquee_p1.x),
+                                              std::min(mb_marquee_p0.y, mb_marquee_p1.y));
+                            const ImVec2 rmax(std::max(mb_marquee_p0.x, mb_marquee_p1.x),
+                                              std::max(mb_marquee_p0.y, mb_marquee_p1.y));
+                            if ((rmax.x - rmin.x) > 3.0f || (rmax.y - rmin.y) > 3.0f) {
+                                dl->AddRectFilled(rmin, rmax, IM_COL32(62, 184, 204, 42), 2.0f);
+                                dl->AddRect(rmin, rmax, IM_COL32(62, 184, 204, 220), 2.0f, 0, 1.4f);
+                            }
+                        } else {
+                            const ImVec2 rmin(std::min(mb_marquee_p0.x, mb_marquee_p1.x),
+                                              std::min(mb_marquee_p0.y, mb_marquee_p1.y));
+                            const ImVec2 rmax(std::max(mb_marquee_p0.x, mb_marquee_p1.x),
+                                              std::max(mb_marquee_p0.y, mb_marquee_p1.y));
+                            if ((rmax.x - rmin.x) > 4.0f || (rmax.y - rmin.y) > 4.0f) {
+                                for (const auto& cr : media_card_rects) {
+                                    const bool overlaps =
+                                        !(cr.p1.x < rmin.x || cr.p0.x > rmax.x ||
+                                          cr.p1.y < rmin.y || cr.p0.y > rmax.y);
+                                    if (overlaps) selected_media_ids.insert(cr.id);
+                                }
+                            }
+                            mb_marquee_active = false;
+                        }
+                    }
+                }
+
+                if (open_rename_folder_popup) {
+                    ImGui::OpenPopup("Rename Folder##media_folder_rename");
+                    open_rename_folder_popup = false;
+                }
+                if (ImGui::BeginPopupModal("Rename Folder##media_folder_rename", nullptr,
+                                             ImGuiWindowFlags_AlwaysAutoResize)) {
+                    ImGui::SetNextItemWidth(240.0f);
+                    const bool enter = ImGui::InputText("Name", rename_folder_buf, sizeof(rename_folder_buf),
+                                                        ImGuiInputTextFlags_EnterReturnsTrue |
+                                                            ImGuiInputTextFlags_AutoSelectAll);
+                    if (enter || ImGui::Button("OK")) {
+                        if (auto* fmut = project.find_folder(rename_folder_id)) {
+                            const std::string new_name(rename_folder_buf);
+                            if (!new_name.empty() && new_name != fmut->name) {
+                                auto bm = project.media_bin;
+                                auto bf = project.media_folders;
+                                fmut->name = new_name;
+                                cmd_stack.execute(
+                                    std::make_unique<splice::core::MediaBinSnapshotCommand>(
+                                        "Rename Folder", bm, bf, project.media_bin, project.media_folders),
+                                    project);
+                            }
+                        }
+                        ImGui::CloseCurrentPopup();
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::Button("Cancel")) {
+                        ImGui::CloseCurrentPopup();
+                    }
+                    ImGui::EndPopup();
                 }
             }
             ImGui::End();
@@ -3540,7 +4044,9 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                     tl_state.video_scroll_y = std::max(0.0f, project.saved_video_scroll_y);
                     tl_state.audio_scroll_y = std::max(0.0f, project.saved_audio_scroll_y);
                     tl_state.video_pane_frac = std::clamp(project.saved_video_pane_frac, 0.1f, 0.9f);
-                    tl_state.playhead_scrubbed = true;
+                    // Do NOT set playhead_scrubbed=true here — dirty=true + last_layer_sig=0 triggers
+                    // one clean open+seek on Frame 1 without causing a spurious scrub_released double-seek on Frame 2.
+                    tl_state.playhead_scrubbed = false;
                     current_project_path = proj_load_job.path;
                     last_autosave_time = ImGui::GetTime();
                     in_start_screen = false;

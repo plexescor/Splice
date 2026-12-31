@@ -24,8 +24,16 @@ namespace splice::core {
 }
 
 using MediaId = uint64_t;
+using FolderId = uint64_t;
 using TrackId = uint64_t;
 using ClipId = uint64_t;
+
+struct MediaFolder {
+    FolderId id = 0;
+    std::string name = "New Folder";
+    FolderId parent_id = 0; // 0 = root of Media Bin
+    uint32_t color_rgba = 0xFF8C6B42u; // ImU32 ABGR default warm slate/amber
+};
 
 enum class TrackType {
     Video,
@@ -63,6 +71,7 @@ struct MediaItem {
     int audio_stream_count = 0;
     // Per-stream waveform bins: (FFmpeg stream_index, normalized peaks [0..1])
     std::vector<std::pair<int, std::vector<float>>> audio_stream_peaks;
+    FolderId folder_id = 0; // 0 = root of Media Bin
 
     [[nodiscard]] const std::vector<float>* peaks_for_stream(int stream_index) const noexcept {
         if (stream_index >= 0) {
@@ -298,6 +307,7 @@ struct Project {
     int height = 1200;
 
     std::vector<MediaItem> media_bin;
+    std::vector<MediaFolder> media_folders;
     std::vector<Track> tracks;
     std::vector<TimelineMarker> markers;
 
@@ -313,6 +323,9 @@ struct Project {
     uint64_t next_id() noexcept { return next_id_counter++; }
 
     MediaId add_media(MediaItem item);
+    FolderId add_folder(std::string name, FolderId parent_id = 0, uint32_t color_rgba = 0xFF8C6B42u);
+    [[nodiscard]] MediaFolder* find_folder(FolderId id) noexcept;
+    [[nodiscard]] const MediaFolder* find_folder(FolderId id) const noexcept;
     TrackId add_track(std::string name, TrackType type);
     void renumber_default_tracks();
 

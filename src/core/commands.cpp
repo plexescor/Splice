@@ -889,4 +889,30 @@ void MarkersSnapshotCommand::undo(Project& project) {
     project.markers = before_;
 }
 
+// ---------------------------------------------------------------------------
+// MediaBinSnapshotCommand
+// ---------------------------------------------------------------------------
+
+MediaBinSnapshotCommand::MediaBinSnapshotCommand(std::string label,
+                                                 std::vector<MediaItem> before_media,
+                                                 std::vector<MediaFolder> before_folders,
+                                                 std::vector<MediaItem> after_media,
+                                                 std::vector<MediaFolder> after_folders)
+    : label_(std::move(label)),
+      before_media_(std::move(before_media)),
+      before_folders_(std::move(before_folders)),
+      after_media_(std::move(after_media)),
+      after_folders_(std::move(after_folders)) {}
+
+bool MediaBinSnapshotCommand::execute(Project& project) {
+    project.media_bin = after_media_;
+    project.media_folders = after_folders_;
+    return true;
+}
+
+void MediaBinSnapshotCommand::undo(Project& project) {
+    project.media_bin = before_media_;
+    project.media_folders = before_folders_;
+}
+
 } // namespace splice::core

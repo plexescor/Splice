@@ -116,6 +116,13 @@ bool save_project(const Project& project, const std::string& path, std::string* 
             << escape_field(mk.label) << '\n';
     }
 
+    for (const auto& fd : project.media_folders) {
+        out << "FOLDER|" << fd.id << '|'
+            << escape_field(fd.name) << '|'
+            << fd.parent_id << '|'
+            << fd.color_rgba << '\n';
+    }
+
     for (const auto& m : project.media_bin) {
         out << "MEDIA|" << m.id << '|'
             << escape_field(m.name) << '|'
@@ -126,7 +133,8 @@ bool save_project(const Project& project, const std::string& path, std::string* 
             << m.fps << '|'
             << (m.has_video ? 1 : 0) << '|'
             << (m.has_audio ? 1 : 0) << '|'
-            << m.audio_stream_count << '\n';
+            << m.audio_stream_count << '|'
+            << m.folder_id << '\n';
     }
 
     for (const auto& t : project.tracks) {
@@ -256,7 +264,15 @@ bool load_project(const std::string& path, Project& out_project, std::string* ou
             m.has_video = (f[8] != "0");
             m.has_audio = (f[9] != "0");
             if (f.size() >= 11) m.audio_stream_count = std::stoi(f[10]);
+            if (f.size() >= 12) m.folder_id = std::stoull(f[11]);
             proj.media_bin.push_back(std::move(m));
+        } else if (f[0] == "FOLDER" && f.size() >= 5) {
+            MediaFolder fd{};
+            fd.id = std::stoull(f[1]);
+            fd.name = unescape_field(f[2]);
+            fd.parent_id = std::stoull(f[3]);
+            fd.color_rgba = static_cast<uint32_t>(std::stoul(f[4]));
+            proj.media_folders.push_back(std::move(fd));
         } else if (f[0] == "TRACK" && f.size() >= 9) {
             Track t{};
             t.id = std::stoull(f[1]);
