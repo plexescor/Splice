@@ -886,7 +886,11 @@ int run_splice_app(const std::string& media_path, int max_frames) {
         return true;
     };
 
-    auto do_save_project = [&](const std::string& path) -> bool {
+    static double last_autosave_time = 0.0;
+    constexpr double kAutosaveIntervalSec = 120.0; // 2 minutes
+    constexpr int kMaxBackupCopies = 5;
+
+    auto do_save_project = [&](const std::string& path, bool is_autosave = false) -> bool {
         std::string target = path;
         if (target.size() < 7 || target.substr(target.size() - 7) != ".splice") {
             target += ".splice";
@@ -896,6 +900,25 @@ int run_splice_app(const std::string& media_path, int max_frames) {
             const std::string stem = std::filesystem::path(target).stem().string();
             if (!stem.empty()) {
                 project.name = stem;
+            }
+        }
+        // Rotate up to 5 rolling backup copies in <parent>/Backups/ before overwriting
+        if (std::filesystem::exists(target)) {
+            std::error_code ec;
+            const std::filesystem::path tp(target);
+            const std::filesystem::path bdir = tp.parent_path() / "Backups";
+            const std::string stem = tp.stem().string();
+            std::filesystem::create_directories(bdir, ec);
+            if (!ec) {
+                for (int bi = kMaxBackupCopies; bi >= 2; --bi) {
+                    const std::filesystem::path src = bdir / (stem + ".backup" + std::to_string(bi - 1) + ".splice");
+                    const std::filesystem::path dst = bdir / (stem + ".backup" + std::to_string(bi) + ".splice");
+                    if (std::filesystem::exists(src, ec)) {
+                        std::filesystem::copy_file(src, dst, std::filesystem::copy_options::overwrite_existing, ec);
+                    }
+                }
+                const std::filesystem::path dst1 = bdir / (stem + ".backup1.splice");
+                std::filesystem::copy_file(tp, dst1, std::filesystem::copy_options::overwrite_existing, ec);
             }
         }
         // Persist per-project timeline playhead, zoom, scroll, and divider state
@@ -912,6 +935,7 @@ int run_splice_app(const std::string& media_path, int max_frames) {
             return false;
         }
         current_project_path = target;
+        last_autosave_time = ImGui::GetTime();
         const std::string parent_dir = std::filesystem::path(target).parent_path().string();
         if (!parent_dir.empty()) {
             settings.project_dir = parent_dir;
@@ -920,8 +944,13 @@ int run_splice_app(const std::string& media_path, int max_frames) {
         }
         splice::core::add_recent_project(project.name, target);
         recent_projects = splice::core::load_recent_projects();
-        status_toast = "Saved " + target;
-        std::println("[project] Saved: {}", target);
+        if (is_autosave) {
+            status_toast = "Auto-saved (5 backups in Backups/)";
+            std::println("[autosave] Saved: {}", target);
+        } else {
+            status_toast = "Saved " + target;
+            std::println("[project] Saved: {}", target);
+        }
         return true;
     };
 
@@ -3471,6 +3500,15 @@ int run_splice_app(const std::string& media_path, int max_frames) {
         }
         } // end editor (not start screen)
 
+        if (!in_start_screen && !current_project_path.empty() &&
+            !export_job.active && !proj_load_job.active) {
+            if (last_autosave_time <= 0.0) {
+                last_autosave_time = ImGui::GetTime();
+            } else if ((ImGui::GetTime() - last_autosave_time) >= kAutosaveIntervalSec) {
+                do_save_project(current_project_path, true);
+            }
+        }
+
         // Poll background project load / create progress bar (runs on BOTH Start Screen & Editor!)
         if (proj_load_job.active) {
             if (proj_load_job.is_create) {
@@ -3494,6 +3532,7 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                     tl_state.video_pane_frac = std::clamp(project.saved_video_pane_frac, 0.1f, 0.9f);
                     tl_state.playhead_scrubbed = true;
                     current_project_path = proj_load_job.path;
+                    last_autosave_time = ImGui::GetTime();
                     in_start_screen = false;
                     dirty = true;
                     splice::core::add_recent_project(project.name, proj_load_job.path);

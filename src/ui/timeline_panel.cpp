@@ -1003,16 +1003,21 @@ void draw_timeline_panel(core::Project& project,
                     const ImVec2 tmin = is_in ? ImVec2(cmin.x, cmin.y) : ImVec2(cmax.x - tpx, cmin.y);
                     const ImVec2 tmax = is_in ? ImVec2(cmin.x + tpx, cmax.y) : ImVec2(cmax.x, cmax.y);
 
-                    // Translucent green fill + diagonal fade ramp + crisp green border
-                    dl->AddRectFilled(tmin, tmax, IM_COL32(46, 204, 113, 125), 3.0f);
+                    // Translucent green fill + diagonal fade ramp + crisp border (highlighted when selected)
+                    const bool trans_sel = state.is_transition_selected(clip.id, is_in);
+                    dl->AddRectFilled(tmin, tmax,
+                                      trans_sel ? IM_COL32(66, 224, 133, 185) : IM_COL32(46, 204, 113, 125),
+                                      3.0f);
                     if (is_in) {
                         dl->AddLine(ImVec2(tmin.x, tmax.y - 2.0f), ImVec2(tmax.x, tmin.y + 2.0f),
-                                    IM_COL32(150, 255, 190, 220), 1.8f);
+                                    trans_sel ? IM_COL32(255, 255, 255, 245) : IM_COL32(150, 255, 190, 220), 1.8f);
                     } else {
                         dl->AddLine(ImVec2(tmin.x, tmin.y + 2.0f), ImVec2(tmax.x, tmax.y - 2.0f),
-                                    IM_COL32(150, 255, 190, 220), 1.8f);
+                                    trans_sel ? IM_COL32(255, 255, 255, 245) : IM_COL32(150, 255, 190, 220), 1.8f);
                     }
-                    dl->AddRect(tmin, tmax, IM_COL32(82, 238, 146, 255), 3.0f, 0, 1.5f);
+                    dl->AddRect(tmin, tmax,
+                                trans_sel ? IM_COL32(255, 255, 255, 255) : IM_COL32(82, 238, 146, 255),
+                                3.0f, 0, trans_sel ? 2.4f : 1.5f);
                     if (tpx >= 40.0f) {
                         char tbuf[48]{};
                         std::snprintf(tbuf, sizeof(tbuf), "%s %.1fs", trans_short_name(tk), dur_sec);
@@ -1029,6 +1034,11 @@ void draw_timeline_panel(core::Project& project,
                                         !dragging_clip && !dragging_edge && !dragging_trans &&
                                         std::abs(mouse.x - hx) <= 6.5f &&
                                         mouse.y >= tmin.y && mouse.y <= tmax.y;
+                    const bool over_body = !over_h && canvas_hovered && mouse_in_pane && !track.locked && !scrubbing &&
+                                           !dragging_volume && !dragging_divider && !dragging_fade &&
+                                           !dragging_clip && !dragging_edge && !dragging_trans &&
+                                           mouse.x >= tmin.x && mouse.x <= tmax.x &&
+                                           mouse.y >= tmin.y && mouse.y <= tmax.y;
                     if (over_h) {
                         over_trans_hit = true;
                         ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
@@ -1064,7 +1074,28 @@ void draw_timeline_panel(core::Project& project,
                                     break;
                                 }
                             }
+                            state.selected_transitions.clear();
+                            state.selected_transitions.push_back({clip.id, is_in});
                             state.selected_clip = clip.id;
+                        }
+                    } else if (over_body) {
+                        over_trans_hit = true;
+                        if (tooltips_enabled()) {
+                            ImGui::SetTooltip("%s Transition (%.2fs)\nClick to select  •  Shift+Click multi-select  •  Delete/Backspace to remove",
+                                              trans_short_name(tk), dur_sec);
+                        }
+                        if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+                            any_clip_clicked = true;
+                            // Clear clip selection so Delete / Backspace deletes the transition(s), not the clip.
+                            state.selected_clip.reset();
+                            state.second_selected_clip.reset();
+                            state.selected_clips.clear();
+                            if (ImGui::GetIO().KeyShift) {
+                                state.toggle_transition_selected(clip.id, is_in);
+                            } else {
+                                state.selected_transitions.clear();
+                                state.selected_transitions.push_back({clip.id, is_in});
+                            }
                         }
                     }
                 };
@@ -1123,6 +1154,7 @@ void draw_timeline_panel(core::Project& project,
                 mouse.y >= cmin.y && mouse.y <= cmax.y) {
                 any_clip_clicked = true;
                 if (ImGui::GetIO().KeyShift) {
+                    state.selected_transitions.clear();
                     if (state.selected_clip.has_value()) {
                         state.selected_clips.insert(*state.selected_clip);
                     }
@@ -1147,6 +1179,7 @@ void draw_timeline_panel(core::Project& project,
                 } else {
                     const bool keep_multi = (state.selected_clips.size() > 1 &&
                                              state.selected_clips.count(clip.id) > 0);
+                    state.selected_transitions.clear();
                     if (!keep_multi) {
                         state.selected_clips.clear();
                         state.selected_clips.insert(clip.id);

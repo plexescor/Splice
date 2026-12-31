@@ -122,6 +122,7 @@ struct ClipEffects {
     KeyframeTrack<float> chroma_spill{0.50f};
 
     [[nodiscard]] EvaluatedClipEffects evaluate(double clip_local_time) const noexcept;
+    void split_at(double clip_local_time, ClipEffects& out_right);
     [[nodiscard]] KeyframeTrack<float>* param_by_name(std::string_view name) noexcept;
     [[nodiscard]] const KeyframeTrack<float>* param_by_name(std::string_view name) const noexcept;
 };

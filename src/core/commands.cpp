@@ -80,6 +80,7 @@ bool split_single_clip_at(Project& project, ClipId id, double t,
     right.timeline_start = t;
     right.in_point = loc.clip->in_point + offset;
     right.linked_clip.reset();
+    loc.clip->effects.split_at(offset, right.effects);
 
     loc.clip->out_point = right.in_point;
     out_right_id = right.id;

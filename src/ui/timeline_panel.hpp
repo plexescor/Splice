@@ -28,10 +28,36 @@ struct TimelineViewState {
     std::optional<core::ClipId> second_selected_clip;
     std::unordered_set<core::ClipId> selected_clips;
 
+    struct SelectedTransition {
+        core::ClipId clip_id = 0;
+        bool is_in = false;
+        bool operator==(const SelectedTransition& o) const noexcept {
+            return clip_id == o.clip_id && is_in == o.is_in;
+        }
+    };
+    std::vector<SelectedTransition> selected_transitions;
+
+    [[nodiscard]] bool is_transition_selected(core::ClipId cid, bool is_in) const noexcept {
+        for (const auto& t : selected_transitions) {
+            if (t.clip_id == cid && t.is_in == is_in) return true;
+        }
+        return false;
+    }
+    void toggle_transition_selected(core::ClipId cid, bool is_in) {
+        for (auto it = selected_transitions.begin(); it != selected_transitions.end(); ++it) {
+            if (it->clip_id == cid && it->is_in == is_in) {
+                selected_transitions.erase(it);
+                return;
+            }
+        }
+        selected_transitions.push_back({cid, is_in});
+    }
+
     void clear_selection() noexcept {
         selected_clip.reset();
         second_selected_clip.reset();
         selected_clips.clear();
+        selected_transitions.clear();
     }
     core::RippleScope ripple_scope = core::RippleScope::AllSyncedTracks;
     core::EditInsertMode insert_mode = core::EditInsertMode::Overwrite;

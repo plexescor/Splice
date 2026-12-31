@@ -237,6 +237,7 @@ bool action_split(core::Project& project, core::CommandStack& commands, Timeline
                 right.timeline_start = state.playhead;
                 right.in_point = loc.clip->in_point + local_split;
                 right.linked_clip.reset();
+                loc.clip->effects.split_at(local_split, right.effects);
                 loc.clip->out_point = right.in_point;
                 old_to_right.emplace(loc.clip->id, right.id);
                 loc.track->clips.push_back(std::move(right));
@@ -269,6 +270,30 @@ bool action_split(core::Project& project, core::CommandStack& commands, Timeline
 
 bool action_delete(core::Project& project, core::CommandStack& commands,
                    TimelineViewState& state, bool ripple) {
+    if (!state.selected_transitions.empty()) {
+        auto before = project.tracks;
+        bool changed = false;
+        for (const auto& st : state.selected_transitions) {
+            auto loc = project.find_clip(st.clip_id);
+            if (!loc.clip || !loc.track || loc.track->locked) continue;
+            if (st.is_in && loc.clip->transition_in != core::TransitionKind::None) {
+                loc.clip->transition_in = core::TransitionKind::None;
+                changed = true;
+            } else if (!st.is_in && loc.clip->transition_out != core::TransitionKind::None) {
+                loc.clip->transition_out = core::TransitionKind::None;
+                changed = true;
+            }
+        }
+        state.selected_transitions.clear();
+        if (changed) {
+            return commands.execute(
+                std::make_unique<core::ProjectSnapshotCommand>(
+                    "Delete Transition(s)", before, project.tracks),
+                project);
+        }
+        return false;
+    }
+
     const auto before_pos = ripple ? snapshot_clip_starts(project)
                                    : std::unordered_map<core::ClipId, ClipAnimSnap>{};
     if (state.selected_clips.size() > 1) {

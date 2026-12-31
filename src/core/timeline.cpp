@@ -30,6 +30,82 @@ EvaluatedClipEffects ClipEffects::evaluate(double clip_local_time) const noexcep
     };
 }
 
+void ClipEffects::split_at(double clip_local_time, ClipEffects& out_right) {
+    auto split_track = [&](KeyframeTrack<float>& left, KeyframeTrack<float>& right) {
+        if (left.empty()) {
+            right = left;
+            return;
+        }
+        const float split_val = left.evaluate(clip_local_time);
+
+        std::vector<Keyframe<float>> left_kfs;
+        std::vector<Keyframe<float>> right_kfs;
+        for (const auto& kf : left.keyframes()) {
+            if (kf.time < clip_local_time - 1e-6) {
+                left_kfs.push_back(kf);
+            } else if (std::abs(kf.time - clip_local_time) <= 1e-6) {
+                left_kfs.push_back(kf);
+                Keyframe<float> rkf = kf;
+                rkf.time = 0.0;
+                right_kfs.push_back(rkf);
+            } else {
+                Keyframe<float> rkf = kf;
+                rkf.time = kf.time - clip_local_time;
+                right_kfs.push_back(rkf);
+            }
+        }
+
+        const bool had_after = !right_kfs.empty();
+        const bool left_has_at_split =
+            (!left_kfs.empty() && std::abs(left_kfs.back().time - clip_local_time) <= 1e-6);
+        if (had_after && !left_has_at_split) {
+            Keyframe<float> end_kf{};
+            end_kf.time = clip_local_time;
+            end_kf.value = split_val;
+            left_kfs.push_back(end_kf);
+        }
+        left.keyframes() = std::move(left_kfs);
+
+        if (right_kfs.empty()) {
+            // Split after all keyframes: right clip holds the final value with zero keyframes.
+            right.keyframes().clear();
+            right.set_default(split_val);
+        } else {
+            const bool right_has_at_zero = (std::abs(right_kfs.front().time) <= 1e-6);
+            if (!right_has_at_zero) {
+                Keyframe<float> start_kf{};
+                start_kf.time = 0.0;
+                start_kf.value = split_val;
+                right_kfs.insert(right_kfs.begin(), start_kf);
+            }
+            right.set_default(split_val);
+            right.keyframes() = std::move(right_kfs);
+        }
+    };
+
+    split_track(pos_x, out_right.pos_x);
+    split_track(pos_y, out_right.pos_y);
+    split_track(scale_x, out_right.scale_x);
+    split_track(scale_y, out_right.scale_y);
+    split_track(rotation_deg, out_right.rotation_deg);
+    split_track(brightness, out_right.brightness);
+    split_track(contrast, out_right.contrast);
+    split_track(saturation, out_right.saturation);
+    split_track(opacity, out_right.opacity);
+    split_track(blur_strength, out_right.blur_strength);
+    split_track(vignette_strength, out_right.vignette_strength);
+    split_track(vignette_radius, out_right.vignette_radius);
+    split_track(crop_left, out_right.crop_left);
+    split_track(crop_right, out_right.crop_right);
+    split_track(crop_top, out_right.crop_top);
+    split_track(crop_bottom, out_right.crop_bottom);
+    split_track(crop_feather, out_right.crop_feather);
+    split_track(speed, out_right.speed);
+    split_track(chroma_similarity, out_right.chroma_similarity);
+    split_track(chroma_smoothness, out_right.chroma_smoothness);
+    split_track(chroma_spill, out_right.chroma_spill);
+}
+
 KeyframeTrack<float>* ClipEffects::param_by_name(std::string_view name) noexcept {
     if (name == "pos_x") return &pos_x;
     if (name == "pos_y") return &pos_y;
