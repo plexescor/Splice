@@ -1876,11 +1876,27 @@ int run_splice_app(const std::string& media_path, int max_frames) {
             static_cast<double>(now_ticks - last_ticks) / 1e9, 0.0, 0.1);
         last_ticks = now_ticks;
 
+        static uint64_t last_touchpad_wheel_ns = 0;
+        bool frame_wheel_touchpad = false;
+        bool frame_saw_wheel = false;
         SDL_Event event{};
         while (SDL_PollEvent(&event)) {
             imgui.process_event(event);
             if (event.type == SDL_EVENT_QUIT) {
                 running = false;
+            } else if (event.type == SDL_EVENT_MOUSE_WHEEL) {
+                const float wx = event.wheel.x;
+                const float wy = event.wheel.y;
+                const bool fractional = (std::abs(wx - std::round(wx)) > 1e-3f) ||
+                                        (std::abs(wy - std::round(wy)) > 1e-3f);
+                const bool both_axes = (std::abs(wx) > 1e-4f) && (std::abs(wy) > 1e-4f);
+                if (fractional || both_axes) {
+                    last_touchpad_wheel_ns = now_ticks;
+                }
+                const bool is_tp = (last_touchpad_wheel_ns != 0) &&
+                                   ((now_ticks - last_touchpad_wheel_ns) < 250'000'000ULL);
+                frame_saw_wheel = true;
+                if (is_tp) frame_wheel_touchpad = true;
             } else if (event.type == SDL_EVENT_DROP_FILE && event.drop.data != nullptr) {
                 pending_imports.push(event.drop.data);
             } else if (event.type == SDL_EVENT_KEY_DOWN && event.key.key == SDLK_F11) {
@@ -1891,6 +1907,10 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                 vk.request_resize();
             }
         }
+        tl_state.wheel_is_touchpad =
+            frame_saw_wheel ? frame_wheel_touchpad
+                            : ((last_touchpad_wheel_ns != 0) &&
+                               ((now_ticks - last_touchpad_wheel_ns) < 250'000'000ULL));
 
         // Process any queued file dialog or drag-and-drop events
         {
@@ -2980,6 +3000,7 @@ int run_splice_app(const std::string& media_path, int max_frames) {
         // Core panel 2: Timeline
         tl_state.show_overlap_indicator = settings.show_overlap_indicator;
         tl_state.scroll_speed = settings.timeline_scroll_speed;
+        tl_state.touchpad_scroll_speed = settings.touchpad_scroll_speed;
         splice::ui::draw_timeline_panel(project, cmd_stack, tl_state, &keybinds, &thumbs);
 
         // Optional panels (hidden by default; toggle via View menu)
@@ -3203,6 +3224,9 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                 changed |= splice::ui::precision_slider_float(
                     "Timeline Scroll Speed", &settings.timeline_scroll_speed, 10.0f, 300.0f, "%.0f px").changed;
                 splice::ui::hover_tooltip("Horizontal scroll speed in pixels per mouse-wheel notch (Shift-drag for precision, double-click for custom value)");
+                changed |= splice::ui::precision_slider_float(
+                    "Touchpad Scroll Speed", &settings.touchpad_scroll_speed, 10.0f, 300.0f, "%.0f px").changed;
+                splice::ui::hover_tooltip("Touchpad horizontal & vertical scroll speed (Shift-drag for precision, double-click for custom value)");
                 ImGui::SeparatorText("Playback");
                 if (ImGui::Checkbox("Decode on main thread", &settings.decode_on_main_thread)) {
                     async_decoder.close();

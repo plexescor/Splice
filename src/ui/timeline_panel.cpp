@@ -236,8 +236,9 @@ void draw_timeline_panel(core::Project& project,
         }
         const float wheel = ImGui::GetIO().MouseWheel;
         const float wheel_h = ImGui::GetIO().MouseWheelH;
+        const float active_scroll_speed = state.wheel_is_touchpad ? state.touchpad_scroll_speed : state.scroll_speed;
         if (std::abs(wheel_h) > 1e-4f) {
-            state.scroll_x = std::max(0.0f, state.scroll_x - wheel_h * state.scroll_speed);
+            state.scroll_x = std::max(0.0f, state.scroll_x - wheel_h * active_scroll_speed);
         }
         if (std::abs(wheel) > 1e-4f) {
             if (ImGui::GetIO().KeyAlt || ImGui::GetIO().KeyCtrl) {
@@ -248,13 +249,18 @@ void draw_timeline_panel(core::Project& project,
                 state.scroll_x = std::max(
                     0.0f, static_cast<float>(state.playhead * state.pixels_per_second) - ph_screen_x);
             } else if (ImGui::GetIO().KeyShift) {
-                state.scroll_x = std::max(0.0f, state.scroll_x - wheel * state.scroll_speed);
+                state.scroll_x = std::max(0.0f, state.scroll_x - wheel * active_scroll_speed);
             } else {
-                state.scroll_x = std::max(0.0f, state.scroll_x - wheel * state.scroll_speed);
+                // Mouse wheel keeps existing horizontal + vertical scroll;
+                // touchpad vertical scroll moves vertically only (horizontal swipe uses wheel_h).
+                const float vert_speed = state.wheel_is_touchpad ? state.touchpad_scroll_speed : 36.0f;
+                if (!state.wheel_is_touchpad) {
+                    state.scroll_x = std::max(0.0f, state.scroll_x - wheel * state.scroll_speed);
+                }
                 if (in_video_pane) {
-                    state.video_scroll_y = std::clamp(state.video_scroll_y + wheel * 36.0f, 0.0f, max_video_scroll);
+                    state.video_scroll_y = std::clamp(state.video_scroll_y + wheel * vert_speed, 0.0f, max_video_scroll);
                 } else if (in_audio_pane) {
-                    state.audio_scroll_y = std::clamp(state.audio_scroll_y - wheel * 36.0f, 0.0f, max_audio_scroll);
+                    state.audio_scroll_y = std::clamp(state.audio_scroll_y - wheel * vert_speed, 0.0f, max_audio_scroll);
                 }
             }
         }

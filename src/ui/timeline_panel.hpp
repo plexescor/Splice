@@ -43,7 +43,9 @@ struct TimelineViewState {
     bool snap_enabled = true;
     bool audio_skim_enabled = false;
     bool show_overlap_indicator = true; // Highlight overlapping clips & linked overlaps in red
-    float scroll_speed = 48.0f;         // Horizontal wheel scroll speed (px per notch)
+    float scroll_speed = 48.0f;          // Horizontal wheel scroll speed (px per notch)
+    float touchpad_scroll_speed = 48.0f; // Touchpad scroll speed (px per unit)
+    bool wheel_is_touchpad = false;      // Current scroll gesture originated from a touchpad
     // Pure visual horizontal offset animation for ripple delete / Q / E / undo / redo.
     std::unordered_map<core::ClipId, ClipSlideAnim> clip_visual_offsets;
 };

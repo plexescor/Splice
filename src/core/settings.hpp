@@ -27,6 +27,7 @@ struct AppSettings {
     bool show_tooltips = true; // Global hover tooltip toggle
     bool show_overlap_indicator = true; // Highlight overlapping clips & linked overlaps in red
     float timeline_scroll_speed = 48.0f; // Horizontal mouse-wheel scroll speed (px per notch)
+    float touchpad_scroll_speed = 48.0f; // Touchpad scroll speed (px per unit)
     // Lazy LRU NV12 frame cache & export queue budget
     int cache_limit_mode = 0;        // 0 = Auto (% of system VRAM budget), 1 = Manual (GiB)
     float cache_vram_percent = 50.0f; // 10..100% (default 50%)

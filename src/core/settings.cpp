@@ -52,6 +52,8 @@ bool load_settings(AppSettings& out, const std::string& path) {
                 out.show_overlap_indicator = (val != "0" && val != "false");
             } else if (key == "timeline_scroll_speed") {
                 out.timeline_scroll_speed = std::max(1.0f, std::stof(val));
+            } else if (key == "touchpad_scroll_speed") {
+                out.touchpad_scroll_speed = std::max(1.0f, std::stof(val));
             } else if (key == "cache_limit_mode") {
                 out.cache_limit_mode = std::clamp(std::stoi(val), 0, 1);
             } else if (key == "cache_vram_percent") {
@@ -122,6 +124,7 @@ bool save_settings(const AppSettings& s, const std::string& path) {
     out << "show_tooltips=" << (s.show_tooltips ? 1 : 0) << '\n';
     out << "show_overlap_indicator=" << (s.show_overlap_indicator ? 1 : 0) << '\n';
     out << "timeline_scroll_speed=" << s.timeline_scroll_speed << '\n';
+    out << "touchpad_scroll_speed=" << s.touchpad_scroll_speed << '\n';
     out << "cache_limit_mode=" << s.cache_limit_mode << '\n';
     out << "cache_vram_percent=" << s.cache_vram_percent << '\n';
     out << "cache_manual_gib=" << s.cache_manual_gib << '\n';
