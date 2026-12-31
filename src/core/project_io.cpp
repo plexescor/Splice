@@ -175,7 +175,8 @@ bool save_project(const Project& project, const std::string& path, std::string* 
                     << c.crop_bottom << '|' << c.crop_feather << '|'
                     << (c.chroma_enabled ? 1 : 0) << '|'
                     << c.chroma_color[0] << '|' << c.chroma_color[1] << '|' << c.chroma_color[2] << '|'
-                    << c.chroma_similarity << '|' << c.chroma_smoothness << '|' << c.chroma_spill << '\n';
+                    << c.chroma_similarity << '|' << c.chroma_smoothness << '|' << c.chroma_spill << '|'
+                    << c.volume << '\n';
             }
 
             write_keyframe_track(out, "pos_x", c.effects.pos_x, 0.0f);
@@ -324,6 +325,9 @@ bool load_project(const std::string& path, Project& out_project, std::string* ou
                 c.chroma_smoothness = std::clamp(std::stof(f[39]), 0.0f, 0.5f);
                 c.chroma_spill = std::clamp(std::stof(f[40]), 0.0f, 1.0f);
             }
+            if (f.size() >= 42) {
+                c.volume = std::max(0.0f, std::stof(f[41]));
+            }
         } else if (f[0] == "KFTRACK" && f.size() >= 3 &&
                    !proj.tracks.empty() && !proj.tracks.back().clips.empty()) {
             auto& c = proj.tracks.back().clips.back();
@@ -352,6 +356,7 @@ bool load_project(const std::string& path, Project& out_project, std::string* ou
         return false;
     }
 
+    proj.renumber_default_tracks();
     out_project = std::move(proj);
     return true;
 }

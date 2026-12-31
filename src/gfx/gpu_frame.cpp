@@ -159,6 +159,9 @@ GpuFrame::GpuFrame(GpuFrame&& other) noexcept
       imported_memory_(std::exchange(other.imported_memory_, VK_NULL_HANDLE)),
       allocation_(std::exchange(other.allocation_, nullptr)),
       alloc_info_(other.alloc_info_),
+      uv_image_(std::exchange(other.uv_image_, VK_NULL_HANDLE)),
+      uv_allocation_(std::exchange(other.uv_allocation_, nullptr)),
+      uv_alloc_info_(other.uv_alloc_info_),
       format_(other.format_),
       tiling_(other.tiling_),
       width_(other.width_),
@@ -175,6 +178,7 @@ GpuFrame::GpuFrame(GpuFrame&& other) noexcept
       approx_bytes_(other.approx_bytes_),
       last_used_tick_(other.last_used_tick_) {
     other.alloc_info_ = {};
+    other.uv_alloc_info_ = {};
 }
 
 GpuFrame& GpuFrame::operator=(GpuFrame&& other) noexcept {
@@ -187,6 +191,10 @@ GpuFrame& GpuFrame::operator=(GpuFrame&& other) noexcept {
         allocation_ = std::exchange(other.allocation_, nullptr);
         alloc_info_ = other.alloc_info_;
         other.alloc_info_ = {};
+        uv_image_ = std::exchange(other.uv_image_, VK_NULL_HANDLE);
+        uv_allocation_ = std::exchange(other.uv_allocation_, nullptr);
+        uv_alloc_info_ = other.uv_alloc_info_;
+        other.uv_alloc_info_ = {};
         format_ = other.format_;
         tiling_ = other.tiling_;
         width_ = other.width_;
@@ -224,6 +232,12 @@ void GpuFrame::destroy() {
             imported_memory_ = VK_NULL_HANDLE;
         }
     } else if (import_path_ == FrameImportPath::LinearMappedFallback) {
+        if (uv_image_ != VK_NULL_HANDLE && uv_allocation_ != nullptr) {
+            vmaDestroyImage(vk_->allocator(), uv_image_, uv_allocation_);
+        }
+        uv_image_ = VK_NULL_HANDLE;
+        uv_allocation_ = nullptr;
+        uv_alloc_info_ = {};
         if (image_ != VK_NULL_HANDLE && allocation_ != nullptr) {
             vmaDestroyImage(vk_->allocator(), image_, allocation_);
         }
@@ -441,8 +455,6 @@ bool GpuFrame::import_vaapi_frame_dmabuf(VulkanContext& vk, const AVFrame* vaapi
 bool GpuFrame::upload_cpu_frame_linear_mapped(VulkanContext& vk, const AVFrame* cpu_frame,
                                               double pts_seconds, VkResult* out_result,
                                               std::string* out_error) {
-    destroy();
-
     auto set_err = [&](std::string msg, VkResult res = VK_ERROR_UNKNOWN) {
         if (out_result) *out_result = res;
         if (out_error) *out_error = std::move(msg);
@@ -456,44 +468,172 @@ bool GpuFrame::upload_cpu_frame_linear_mapped(VulkanContext& vk, const AVFrame* 
     const uint32_t w = static_cast<uint32_t>(cpu_frame->width);
     const uint32_t h = static_cast<uint32_t>(cpu_frame->height);
 
-    VkImageCreateInfo ici{};
-    ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-    ici.imageType = VK_IMAGE_TYPE_2D;
-    ici.format = VK_FORMAT_R8G8B8A8_UNORM;
-    ici.extent = {w, h, 1};
-    ici.mipLevels = 1;
-    ici.arrayLayers = 1;
-    ici.samples = VK_SAMPLE_COUNT_1_BIT;
-    ici.tiling = VK_IMAGE_TILING_LINEAR;
-    ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-    ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    ici.initialLayout = VK_IMAGE_LAYOUT_PREINITIALIZED;
+    // Direct GPU NV12 fast path: upload raw Y (R8) + UV (RG8) planes via row memcpy
+    // with ZERO CPU sws_scale (~2.7x less bandwidth). transform_color.comp converts
+    // NV12 -> RGBA8 directly on the GPU!
+    const bool is_nv12 = (cpu_frame->format == AV_PIX_FMT_NV12 &&
+                          w >= 2 && h >= 2 &&
+                          cpu_frame->data[0] != nullptr && cpu_frame->data[1] != nullptr);
+    if (is_nv12) {
+        const uint32_t uv_w = w / 2;
+        const uint32_t uv_h = h / 2;
+        const bool can_reuse = (vk_ == &vk &&
+                                import_path_ == FrameImportPath::LinearMappedFallback &&
+                                image_ != VK_NULL_HANDLE && uv_image_ != VK_NULL_HANDLE &&
+                                format_ == VK_FORMAT_R8_UNORM &&
+                                width_ == w && height_ == h &&
+                                alloc_info_.pMappedData != nullptr &&
+                                uv_alloc_info_.pMappedData != nullptr);
+        if (!can_reuse) {
+            destroy();
+            VmaAllocationCreateInfo aci = VulkanContext::unified_alloc_info(true);
 
-    VmaAllocationCreateInfo aci = VulkanContext::unified_alloc_info(true);
+            VkImageCreateInfo yci{};
+            yci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+            yci.imageType = VK_IMAGE_TYPE_2D;
+            yci.format = VK_FORMAT_R8_UNORM;
+            yci.extent = {w, h, 1};
+            yci.mipLevels = 1;
+            yci.arrayLayers = 1;
+            yci.samples = VK_SAMPLE_COUNT_1_BIT;
+            yci.tiling = VK_IMAGE_TILING_LINEAR;
+            yci.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+            yci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            yci.initialLayout = VK_IMAGE_LAYOUT_PREINITIALIZED;
 
-    VkImage image = VK_NULL_HANDLE;
-    VmaAllocation alloc = nullptr;
-    VmaAllocationInfo info{};
-    const VkResult res = vmaCreateImage(vk.allocator(), &ici, &aci, &image, &alloc, &info);
-    if (res != VK_SUCCESS) {
-        return set_err("vmaCreateImage(LINEAR) failed: VkResult=" + std::to_string(res), res);
+            VkImage y_img = VK_NULL_HANDLE;
+            VmaAllocation y_alloc = nullptr;
+            VmaAllocationInfo y_info{};
+            VkResult res = vmaCreateImage(vk.allocator(), &yci, &aci, &y_img, &y_alloc, &y_info);
+            if (res != VK_SUCCESS) {
+                return set_err("vmaCreateImage(NV12 Y) failed: VkResult=" + std::to_string(res), res);
+            }
+
+            VkImageCreateInfo uvci = yci;
+            uvci.format = VK_FORMAT_R8G8_UNORM;
+            uvci.extent = {uv_w, uv_h, 1};
+
+            VkImage uv_img = VK_NULL_HANDLE;
+            VmaAllocation uv_alloc = nullptr;
+            VmaAllocationInfo uv_info{};
+            res = vmaCreateImage(vk.allocator(), &uvci, &aci, &uv_img, &uv_alloc, &uv_info);
+            if (res != VK_SUCCESS) {
+                vmaDestroyImage(vk.allocator(), y_img, y_alloc);
+                return set_err("vmaCreateImage(NV12 UV) failed: VkResult=" + std::to_string(res), res);
+            }
+
+            vk_ = &vk;
+            image_ = y_img;
+            allocation_ = y_alloc;
+            alloc_info_ = y_info;
+            uv_image_ = uv_img;
+            uv_allocation_ = uv_alloc;
+            uv_alloc_info_ = uv_info;
+            format_ = VK_FORMAT_R8_UNORM;
+            tiling_ = VK_IMAGE_TILING_LINEAR;
+            width_ = w;
+            height_ = h;
+            import_path_ = FrameImportPath::LinearMappedFallback;
+            drm_modifier_ = 0;
+            drm_fourcc_ = 0;
+            plane_count_ = 2;
+            memory_type_index_ = y_info.memoryType;
+            memory_heap_index_ = vk.memory_type_heap_index(y_info.memoryType);
+            memory_property_flags_ = vk.memory_type_flags(y_info.memoryType);
+            approx_bytes_ = static_cast<uint64_t>(y_info.size + uv_info.size);
+        }
+
+        VkImageSubresource sub{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
+        VkSubresourceLayout y_layout{}, uv_layout{};
+        vkGetImageSubresourceLayout(vk.device(), image_, &sub, &y_layout);
+        vkGetImageSubresourceLayout(vk.device(), uv_image_, &sub, &uv_layout);
+
+        uint8_t* dst_y = static_cast<uint8_t*>(alloc_info_.pMappedData) + y_layout.offset;
+        const uint8_t* src_y = cpu_frame->data[0];
+        for (uint32_t y = 0; y < h; ++y) {
+            std::memcpy(dst_y + static_cast<size_t>(y) * y_layout.rowPitch,
+                        src_y + static_cast<size_t>(y) * cpu_frame->linesize[0],
+                        w);
+        }
+        uint8_t* dst_uv = static_cast<uint8_t*>(uv_alloc_info_.pMappedData) + uv_layout.offset;
+        const uint8_t* src_uv = cpu_frame->data[1];
+        const size_t uv_row_bytes = static_cast<size_t>(uv_w) * 2;
+        for (uint32_t y = 0; y < uv_h; ++y) {
+            std::memcpy(dst_uv + static_cast<size_t>(y) * uv_layout.rowPitch,
+                        src_uv + static_cast<size_t>(y) * cpu_frame->linesize[1],
+                        uv_row_bytes);
+        }
+
+        pts_seconds_ = pts_seconds;
+        source_pix_fmt_ = static_cast<AVPixelFormat>(cpu_frame->format);
+        if (out_result) *out_result = VK_SUCCESS;
+        return true;
+    }
+
+    // RGBA8 fallback path (still images, PNG/JPG, non-NV12 formats) — reuses allocation
+    // when dimensions and format match to avoid per-frame vmaCreateImage churn.
+    const bool can_reuse_rgba = (vk_ == &vk &&
+                                 import_path_ == FrameImportPath::LinearMappedFallback &&
+                                 image_ != VK_NULL_HANDLE && uv_image_ == VK_NULL_HANDLE &&
+                                 format_ == VK_FORMAT_R8G8B8A8_UNORM &&
+                                 width_ == w && height_ == h &&
+                                 alloc_info_.pMappedData != nullptr);
+    if (!can_reuse_rgba) {
+        destroy();
+        VkImageCreateInfo ici{};
+        ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ici.imageType = VK_IMAGE_TYPE_2D;
+        ici.format = VK_FORMAT_R8G8B8A8_UNORM;
+        ici.extent = {w, h, 1};
+        ici.mipLevels = 1;
+        ici.arrayLayers = 1;
+        ici.samples = VK_SAMPLE_COUNT_1_BIT;
+        ici.tiling = VK_IMAGE_TILING_LINEAR;
+        ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ici.initialLayout = VK_IMAGE_LAYOUT_PREINITIALIZED;
+
+        VmaAllocationCreateInfo aci = VulkanContext::unified_alloc_info(true);
+        VkImage image = VK_NULL_HANDLE;
+        VmaAllocation alloc = nullptr;
+        VmaAllocationInfo info{};
+        const VkResult res = vmaCreateImage(vk.allocator(), &ici, &aci, &image, &alloc, &info);
+        if (res != VK_SUCCESS) {
+            return set_err("vmaCreateImage(LINEAR) failed: VkResult=" + std::to_string(res), res);
+        }
+
+        vk_ = &vk;
+        image_ = image;
+        allocation_ = alloc;
+        alloc_info_ = info;
+        format_ = VK_FORMAT_R8G8B8A8_UNORM;
+        tiling_ = VK_IMAGE_TILING_LINEAR;
+        width_ = w;
+        height_ = h;
+        import_path_ = FrameImportPath::LinearMappedFallback;
+        drm_modifier_ = 0;
+        drm_fourcc_ = 0;
+        plane_count_ = 1;
+        memory_type_index_ = info.memoryType;
+        memory_heap_index_ = vk.memory_type_heap_index(info.memoryType);
+        memory_property_flags_ = vk.memory_type_flags(info.memoryType);
+        approx_bytes_ = static_cast<uint64_t>(info.size);
     }
 
     VkImageSubresource sub{};
     sub.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     VkSubresourceLayout layout{};
-    vkGetImageSubresourceLayout(vk.device(), image, &sub, &layout);
+    vkGetImageSubresourceLayout(vk.device(), image_, &sub, &layout);
 
     SwsContext* sws = sws_getContext(
         cpu_frame->width, cpu_frame->height, static_cast<AVPixelFormat>(cpu_frame->format),
         cpu_frame->width, cpu_frame->height, AV_PIX_FMT_RGBA,
         SWS_BILINEAR, nullptr, nullptr, nullptr);
     if (!sws) {
-        vmaDestroyImage(vk.allocator(), image, alloc);
         return set_err("sws_getContext failed");
     }
 
-    uint8_t* dst_base = static_cast<uint8_t*>(info.pMappedData) + layout.offset;
+    uint8_t* dst_base = static_cast<uint8_t*>(alloc_info_.pMappedData) + layout.offset;
     uint8_t* dst_planes[4] = {dst_base, nullptr, nullptr, nullptr};
     int dst_linesizes[4] = {static_cast<int>(layout.rowPitch), 0, 0, 0};
 
@@ -501,25 +641,8 @@ bool GpuFrame::upload_cpu_frame_linear_mapped(VulkanContext& vk, const AVFrame* 
               dst_planes, dst_linesizes);
     sws_freeContext(sws);
 
-    vk_ = &vk;
-    image_ = image;
-    allocation_ = alloc;
-    alloc_info_ = info;
-    format_ = VK_FORMAT_R8G8B8A8_UNORM;
-    tiling_ = VK_IMAGE_TILING_LINEAR;
-    width_ = w;
-    height_ = h;
     pts_seconds_ = pts_seconds;
-    import_path_ = FrameImportPath::LinearMappedFallback;
     source_pix_fmt_ = static_cast<AVPixelFormat>(cpu_frame->format);
-    drm_modifier_ = 0;
-    drm_fourcc_ = 0;
-    plane_count_ = 1;
-    memory_type_index_ = info.memoryType;
-    memory_heap_index_ = vk.memory_type_heap_index(info.memoryType);
-    memory_property_flags_ = vk.memory_type_flags(info.memoryType);
-    approx_bytes_ = static_cast<uint64_t>(info.size);
-
     if (out_result) *out_result = VK_SUCCESS;
     return true;
 }

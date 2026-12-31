@@ -1,8 +1,14 @@
 #pragma once
 
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 #include <imgui.h>
 #include <vulkan/vulkan.h>
@@ -13,8 +19,9 @@
 namespace splice::gfx {
 
 // Lazily extracts and caches small video thumbnails (every `interval_sec` seconds,
-// default 10s) into VMA-allocated HOST_VISIBLE | HOST_COHERENT VkImages (no staging
-// buffer). Extracts at most 1 thumbnail per UI tick so timeline rendering stays smooth.
+// default 10s) on a background worker thread, then uploads finished 128x72 RGBA buffers
+// into VMA-allocated HOST_VISIBLE | HOST_COHERENT VkImages on the main thread so the
+// UI never stalls when opening projects or scrolling the timeline.
 class ThumbnailCache {
 public:
     ThumbnailCache() = default;
@@ -26,11 +33,12 @@ public:
     void initialize(VulkanContext& vk, ui::ImGuiLayer& imgui, double interval_sec = 10.0);
     void shutdown();
 
-    // Resets the per-frame decode budget (call once per UI frame).
-    void begin_frame() noexcept { decodes_this_frame_ = 0; }
+    // Uploads up to `kMaxUploadsPerFrame` finished thumbnails from the worker thread.
+    // Call once per UI frame on the main thread.
+    void begin_frame();
 
-    // Returns ImTextureID for the thumbnail bucket covering `source_time_sec`,
-    // or ImTextureID_Invalid if not yet decoded (will queue/decode on next budget tick).
+    // Non-blocking: returns ImTextureID for the thumbnail bucket covering `source_time_sec`,
+    // or ImTextureID_Invalid if not yet decoded (queues background decode immediately).
     [[nodiscard]] ImTextureID get_or_request(const std::string& media_path, double source_time_sec);
 
     [[nodiscard]] double interval_seconds() const noexcept { return interval_sec_; }
@@ -44,17 +52,39 @@ private:
         bool failed = false;
     };
 
-    bool extract_thumbnail(const std::string& path, double target_sec, ThumbEntry& out);
+    struct DecodeRequest {
+        std::string key;
+        std::string path;
+        double target_sec = 0.0;
+    };
+
+    struct DecodeResult {
+        std::string key;
+        bool ok = false;
+        std::vector<uint8_t> rgba; // kThumbW * kThumbH * 4
+    };
+
+    void worker_loop();
+    static bool decode_thumbnail_rgba(const std::string& path, double target_sec,
+                                      std::vector<uint8_t>& out_rgba);
+    bool upload_rgba_texture(const std::vector<uint8_t>& rgba, ThumbEntry& out);
 
     VulkanContext* vk_ = nullptr;
     ui::ImGuiLayer* imgui_ = nullptr;
     double interval_sec_ = 10.0;
-    int decodes_this_frame_ = 0;
     std::unordered_map<std::string, ThumbEntry> cache_;
+
+    std::mutex mtx_;
+    std::condition_variable cv_;
+    std::deque<DecodeRequest> pending_q_;
+    std::deque<DecodeResult> ready_q_;
+    std::unordered_set<std::string> in_flight_;
+    bool stop_worker_ = false;
+    std::thread worker_;
 
     static constexpr uint32_t kThumbW = 128;
     static constexpr uint32_t kThumbH = 72;
-    static constexpr int kMaxDecodesPerFrame = 1;
+    static constexpr int kMaxUploadsPerFrame = 4;
 };
 
 } // namespace splice::gfx

@@ -1,4 +1,4 @@
-#include "ui/timeline_panel.hpp"
+#include "ui/timeline_internal.hpp"
 #include "ui/effects_panel.hpp"
 #include "ui/precision_widgets.hpp"
 
@@ -8,825 +8,13 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 #include <imgui.h>
 
 namespace splice::ui {
 
-namespace {
-
-// Default marker color (Red) + 20 most common marker colors
-ImU32 g_default_marker_color = IM_COL32(255, 59, 59, 255);
-constexpr ImU32 kMarkerPalette[20] = {
-    IM_COL32(255,  59,  59, 255), // Red (default)
-    IM_COL32(255, 107,  74, 255), // Coral
-    IM_COL32(255, 149,   0, 255), // Orange
-    IM_COL32(255, 196,   0, 255), // Amber
-    IM_COL32(255, 235,  59, 255), // Yellow
-    IM_COL32(162, 224,  48, 255), // Lime
-    IM_COL32( 52, 199,  89, 255), // Green
-    IM_COL32( 16, 185, 129, 255), // Emerald
-    IM_COL32( 20, 184, 166, 255), // Teal
-    IM_COL32( 56, 189, 248, 255), // Cyan
-    IM_COL32( 96, 165, 250, 255), // Sky
-    IM_COL32( 59, 130, 246, 255), // Blue
-    IM_COL32( 99, 102, 241, 255), // Indigo
-    IM_COL32(139,  92, 246, 255), // Violet
-    IM_COL32(168,  85, 247, 255), // Purple
-    IM_COL32(217,  70, 239, 255), // Magenta
-    IM_COL32(236,  72, 153, 255), // Pink
-    IM_COL32(244,  63,  94, 255), // Rose
-    IM_COL32(245, 247, 250, 255), // White
-    IM_COL32(148, 163, 184, 255), // Gray
-};
-
-constexpr float kHeaderWidth = 172.0f;
-constexpr float kRulerHeight = 28.0f;
-constexpr float kTrackHeight = 58.0f;
-constexpr float kTrackGap = 4.0f;
-
-std::string format_timecode(double seconds) {
-    if (seconds < 0.0) seconds = 0.0;
-    const int total_ms = static_cast<int>(std::llround(seconds * 1000.0));
-    const int mins = total_ms / 60000;
-    const int secs = (total_ms / 1000) % 60;
-    const int ms = total_ms % 1000;
-    char buf[32]{};
-    std::snprintf(buf, sizeof(buf), "%02d:%02d.%03d", mins, secs, ms);
-    return std::string(buf);
-}
-
-double pick_ruler_step(float pps) noexcept {
-    constexpr double kSteps[] = {0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0};
-    for (double s : kSteps) {
-        if (s * pps >= 72.0f) {
-            return s;
-        }
-    }
-    return 60.0;
-}
-
-void draw_audio_waveform(ImDrawList* dl,
-                         const ImVec2& clip_min,
-                         const ImVec2& clip_max,
-                         const core::Clip& clip,
-                         const core::MediaItem* media,
-                         float track_volume,
-                         ImU32 wave_col) {
-    const float w = clip_max.x - clip_min.x;
-    const float h = clip_max.y - clip_min.y;
-    if (w < 6.0f || h < 12.0f) {
-        return;
-    }
-
-    const float mid_y = (clip_min.y + clip_max.y) * 0.5f + 5.0f;
-    const float max_amp = (h * 0.38f);
-    const int num_cols = std::max(1, static_cast<int>(w));
-    const double clip_dur = std::max(1e-4, clip.duration());
-
-    const auto* peaks = (media && media->duration > 0.0)
-                            ? media->peaks_for_stream(clip.audio_stream_index)
-                            : nullptr;
-    const size_t n_peaks = peaks ? peaks->size() : 0;
-
-    dl->PushClipRect(clip_min, clip_max, true);
-    // Faint zero-crossing center line
-    const ImU32 center_col = (wave_col & 0x00FFFFFFu) | 0x55000000u;
-    dl->AddLine(ImVec2(clip_min.x, mid_y), ImVec2(clip_max.x, mid_y), center_col, 1.0f);
-
-    if (n_peaks > 0) {
-        // Draw a continuous, filled min/max peak envelope (1px columns, zero gaps)
-        // taking the TRUE max across every bin spanning each pixel column so sharp
-        // transients never disappear when zoomed out!
-        for (int i = 0; i < num_cols; ++i) {
-            const double u0 = static_cast<double>(i) / static_cast<double>(num_cols);
-            const double u1 = static_cast<double>(i + 1) / static_cast<double>(num_cols);
-            const double st0 = clip.source_time_at(u0 * clip_dur);
-            const double st1 = clip.source_time_at(u1 * clip_dur);
-            const double t_lo = std::min(st0, st1);
-            const double t_hi = std::max(st0, st1);
-
-            const double norm0 = std::clamp(t_lo / media->duration, 0.0, 1.0);
-            const double norm1 = std::clamp(t_hi / media->duration, 0.0, 1.0);
-            size_t idx0 = std::min(n_peaks - 1, static_cast<size_t>(norm0 * static_cast<double>(n_peaks)));
-            size_t idx1 = std::min(n_peaks - 1, static_cast<size_t>(norm1 * static_cast<double>(n_peaks)));
-            if (idx1 < idx0) std::swap(idx0, idx1);
-
-            float peak = 0.0f;
-            for (size_t k = idx0; k <= idx1; ++k) {
-                if ((*peaks)[k] > peak) peak = (*peaks)[k];
-            }
-            const float amp = std::clamp(peak * track_volume, 0.0f, 1.35f);
-            const float half_h = std::min(h * 0.44f, amp * max_amp);
-            if (half_h < 0.75f) continue;
-
-            const float x = clip_min.x + static_cast<float>(i) + 0.5f;
-            dl->AddLine(ImVec2(x, mid_y - half_h), ImVec2(x, mid_y + half_h), wave_col, 1.0f);
-        }
-    } else {
-        // Fallback placeholder when no audio peaks were extracted
-        for (int i = 0; i < num_cols; ++i) {
-            const double u = (static_cast<double>(i) + 0.5) / static_cast<double>(num_cols);
-            const double src_t = clip.source_time_at(u * clip_dur);
-            const float amp = std::clamp(
-                (0.15f + 0.35f * std::abs(std::sin(static_cast<float>(src_t) * 7.3f) *
-                                          std::cos(static_cast<float>(src_t) * 2.1f))) * track_volume,
-                0.02f, 1.0f);
-            const float half_h = std::min(h * 0.44f, amp * max_amp);
-            const float x = clip_min.x + static_cast<float>(i) + 0.5f;
-            dl->AddLine(ImVec2(x, mid_y - half_h), ImVec2(x, mid_y + half_h), wave_col, 1.0f);
-        }
-    }
-    dl->PopClipRect();
-}
-
-struct ClipAnimSnap {
-    double timeline_start = 0.0;
-    double in_point = 0.0;
-};
-
-std::unordered_map<core::ClipId, ClipAnimSnap> snapshot_clip_starts(const core::Project& project) {
-    std::unordered_map<core::ClipId, ClipAnimSnap> map;
-    for (const auto& t : project.tracks) {
-        for (const auto& c : t.clips) {
-            map.emplace(c.id, ClipAnimSnap{c.timeline_start, c.in_point});
-        }
-    }
-    return map;
-}
-
-void record_clip_slide_animation(const core::Project& project,
-                                 const std::unordered_map<core::ClipId, ClipAnimSnap>& before,
-                                 TimelineViewState& state) {
-    for (const auto& t : project.tracks) {
-        for (const auto& c : t.clips) {
-            if (auto it = before.find(c.id); it != before.end()) {
-                double delta = it->second.timeline_start - c.timeline_start;
-                if (std::abs(delta) <= 1e-4) {
-                    // Left ripple trim (Q): timeline_start stays at the cut while
-                    // in_point advances by the trimmed head duration. Slide the
-                    // remaining clip left from the playhead into the cut point.
-                    const double head_trimmed = c.in_point - it->second.in_point;
-                    if (head_trimmed > 1e-4) {
-                        delta = head_trimmed;
-                    }
-                }
-                if (std::abs(delta) > 1e-4) {
-                    ClipSlideAnim anim{};
-                    anim.start_offset_sec = delta;
-                    anim.start_time = -1.0; // stamped on first rendered frame (survives decode hitch)
-                    anim.duration = 0.24;
-                    state.clip_visual_offsets[c.id] = anim;
-                }
-            }
-        }
-    }
-}
-
-std::unordered_set<core::ClipId> collect_linked_group(const core::Project& project,
-                                                      core::ClipId seed_id) {
-    std::unordered_set<core::ClipId> group;
-    std::vector<core::ClipId> frontier = {seed_id};
-    group.insert(seed_id);
-    while (!frontier.empty()) {
-        const core::ClipId cur = frontier.back();
-        frontier.pop_back();
-        for (const auto& tr : project.tracks) {
-            for (const auto& c : tr.clips) {
-                if (c.id == cur && c.linked_clip.has_value() &&
-                    group.insert(*c.linked_clip).second) {
-                    frontier.push_back(*c.linked_clip);
-                } else if (c.linked_clip.has_value() && *c.linked_clip == cur &&
-                           group.insert(c.id).second) {
-                    frontier.push_back(c.id);
-                }
-            }
-        }
-    }
-    return group;
-}
-
-} // namespace
-
-bool action_split(core::Project& project, core::CommandStack& commands, TimelineViewState& state) {
-    if (state.selected_clip.has_value()) {
-        auto group = collect_linked_group(project, *state.selected_clip);
-        auto find_spanning_in_group = [&](const std::unordered_set<core::ClipId>& g) {
-            std::vector<core::ClipId> out;
-            for (const auto& tr : project.tracks) {
-                if (tr.locked) continue;
-                for (const auto& c : tr.clips) {
-                    if (g.count(c.id) > 0 &&
-                        state.playhead > c.timeline_start + 1e-4 &&
-                        state.playhead < c.timeline_end() - 1e-4) {
-                        out.push_back(c.id);
-                    }
-                }
-            }
-            return out;
-        };
-
-        std::vector<core::ClipId> to_split = find_spanning_in_group(group);
-        if (to_split.empty()) {
-            // Standard NLE behavior: if the selected clip doesn't span the playhead,
-            // target the clip under the playhead on the selected clip's track (and its
-            // own linked group), leaving unlinked tracks untouched.
-            if (const auto sel_loc = project.find_clip(*state.selected_clip);
-                sel_loc.track && !sel_loc.track->locked) {
-                for (const auto& c : sel_loc.track->clips) {
-                    if (state.playhead > c.timeline_start + 1e-4 &&
-                        state.playhead < c.timeline_end() - 1e-4) {
-                        group = collect_linked_group(project, c.id);
-                        to_split = find_spanning_in_group(group);
-                        break;
-                    }
-                }
-            }
-        }
-        if (!to_split.empty()) {
-            auto before = project.tracks;
-            std::unordered_map<core::ClipId, core::ClipId> old_links;
-            std::unordered_map<core::ClipId, core::ClipId> old_to_right;
-            for (const auto cid : to_split) {
-                if (const auto loc = project.find_clip(cid); loc.clip && loc.clip->linked_clip.has_value()) {
-                    old_links.emplace(cid, *loc.clip->linked_clip);
-                }
-            }
-            for (const auto cid : to_split) {
-                auto loc = project.find_clip(cid);
-                if (!loc.clip || loc.track->locked) continue;
-                const double local_split = state.playhead - loc.clip->timeline_start;
-                core::Clip right = *loc.clip;
-                right.id = project.next_id();
-                right.timeline_start = state.playhead;
-                right.in_point = loc.clip->in_point + local_split;
-                right.linked_clip.reset();
-                loc.clip->out_point = right.in_point;
-                old_to_right.emplace(loc.clip->id, right.id);
-                loc.track->clips.push_back(std::move(right));
-                loc.track->sort_clips();
-            }
-            // Preserve the exact link topology on the new right-hand halves
-            // (works for V+A, V+A1+A2+A3, A+A, and multi-hop chains).
-            for (const auto& [old_id, old_partner] : old_links) {
-                const auto it_a = old_to_right.find(old_id);
-                const auto it_b = old_to_right.find(old_partner);
-                if (it_a != old_to_right.end() && it_b != old_to_right.end()) {
-                    if (auto rl = project.find_clip(it_a->second); rl.clip) {
-                        rl.clip->linked_clip = it_b->second;
-                    }
-                }
-            }
-            return commands.execute(
-                std::make_unique<core::ProjectSnapshotCommand>("Split Clip(s)", before, project.tracks),
-                project);
-        }
-        return false;
-    }
-    return commands.execute(
-        std::make_unique<core::SplitUnderPlayheadCommand>(state.playhead), project);
-}
-
-bool action_delete(core::Project& project, core::CommandStack& commands,
-                   TimelineViewState& state, bool ripple) {
-    const auto before_pos = ripple ? snapshot_clip_starts(project)
-                                   : std::unordered_map<core::ClipId, ClipAnimSnap>{};
-    if (state.selected_clips.size() > 1) {
-        auto before = project.tracks;
-        std::unordered_set<core::ClipId> to_delete;
-        for (const core::ClipId sid : state.selected_clips) {
-            const auto grp = collect_linked_group(project, sid);
-            to_delete.insert(grp.begin(), grp.end());
-        }
-        bool removed_any = false;
-        for (auto& tr : project.tracks) {
-            if (tr.locked) continue;
-            auto old_sz = tr.clips.size();
-            std::erase_if(tr.clips, [&](const core::Clip& c) {
-                return to_delete.count(c.id) > 0;
-            });
-            if (tr.clips.size() != old_sz) removed_any = true;
-        }
-        if (removed_any) {
-            state.clear_selection();
-            return commands.execute(
-                std::make_unique<core::ProjectSnapshotCommand>("Delete Selected Clips", before, project.tracks),
-                project);
-        }
-        return false;
-    }
-    if (state.selected_clip.has_value() && project.find_clip(*state.selected_clip).clip != nullptr) {
-        const auto id = *state.selected_clip;
-        bool ok = false;
-        if (ripple) {
-            // Selected specific clip: ripple delete on that track + delete its linked clips.
-            ok = commands.execute(
-                std::make_unique<core::RippleDeleteCommand>(id, core::RippleScope::CurrentTrack, true), project);
-        } else {
-            ok = commands.execute(
-                std::make_unique<core::DeleteClipCommand>(id, true), project);
-        }
-        if (ok) {
-            if (ripple) record_clip_slide_animation(project, before_pos, state);
-            state.clear_selection();
-        }
-        return ok;
-    }
-    const bool ok = commands.execute(
-        std::make_unique<core::DeleteUnderPlayheadCommand>(state.playhead, ripple, state.ripple_scope),
-        project);
-    if (ok && ripple) {
-        record_clip_slide_animation(project, before_pos, state);
-    }
-    return ok;
-}
-
-bool action_ripple_trim_left(core::Project& project, core::CommandStack& commands,
-                             TimelineViewState& state) {
-    // Remember the start of the trimmed clip so the playhead snaps to the cut point
-    // (making Q visually distinct from E, which keeps the playhead at the trailing cut).
-    double snap_to = state.playhead;
-    if (state.selected_clip.has_value()) {
-        if (const auto loc = project.find_clip(*state.selected_clip); loc.track) {
-            if (loc.clip && loc.clip->contains_time(state.playhead)) {
-                snap_to = loc.clip->timeline_start;
-            } else {
-                for (const auto& c : loc.track->clips) {
-                    if (c.contains_time(state.playhead)) {
-                        snap_to = std::min(snap_to, c.timeline_start);
-                    }
-                }
-            }
-        }
-    } else {
-        for (const auto& t : project.tracks) {
-            if (t.locked) continue;
-            for (const auto& c : t.clips) {
-                if (c.contains_time(state.playhead)) {
-                    snap_to = std::min(snap_to, c.timeline_start);
-                }
-            }
-        }
-    }
-
-    core::RippleScope eff_scope = state.ripple_scope;
-    if (state.selected_clip.has_value() && collect_linked_group(project, *state.selected_clip).size() <= 1) {
-        // Selected clip is unlinked: trim ONLY its own track!
-        eff_scope = core::RippleScope::CurrentTrack;
-    }
-    const auto before_pos = snapshot_clip_starts(project);
-    const bool ok = commands.execute(
-        std::make_unique<core::RippleTrimCommand>(
-            state.playhead, core::RippleTrimCommand::Side::Left,
-            eff_scope, state.selected_clip),
-        project);
-    if (ok) {
-        record_clip_slide_animation(project, before_pos, state);
-        state.playhead = std::max(0.0, snap_to);
-        state.playhead_scrubbed = true;
-    }
-    return ok;
-}
-
-bool action_ripple_trim_right(core::Project& project, core::CommandStack& commands,
-                              TimelineViewState& state) {
-    core::RippleScope eff_scope = state.ripple_scope;
-    if (state.selected_clip.has_value() && collect_linked_group(project, *state.selected_clip).size() <= 1) {
-        eff_scope = core::RippleScope::CurrentTrack;
-    }
-    const auto before_pos = snapshot_clip_starts(project);
-    const bool ok = commands.execute(
-        std::make_unique<core::RippleTrimCommand>(
-            state.playhead, core::RippleTrimCommand::Side::Right,
-            eff_scope, state.selected_clip),
-        project);
-    if (ok) {
-        record_clip_slide_animation(project, before_pos, state);
-    }
-    return ok;
-}
-
-bool action_toggle_link(core::Project& project, core::CommandStack& commands,
-                        TimelineViewState& state) {
-    if (state.selected_clips.size() >= 2 && state.selected_clip.has_value()) {
-        // Link ALL Shift-selected clips to the primary clip atomically
-        auto before = project.tracks;
-        const core::ClipId primary = *state.selected_clip;
-        std::optional<core::ClipId> first_other;
-        for (const core::ClipId cid : state.selected_clips) {
-            if (cid == primary) continue;
-            if (!first_other.has_value()) first_other = cid;
-            if (auto loc = project.find_clip(cid); loc.clip) {
-                loc.clip->linked_clip = primary;
-            }
-        }
-        if (first_other.has_value()) {
-            if (auto ploc = project.find_clip(primary); ploc.clip) {
-                ploc.clip->linked_clip = *first_other;
-            }
-        }
-        return commands.execute(
-            std::make_unique<core::ProjectSnapshotCommand>("Link Selected Clips", before, project.tracks),
-            project);
-    }
-    if (state.selected_clip.has_value() && state.second_selected_clip.has_value()) {
-        return commands.execute(
-            core::AttachDetachLinkCommand::attach(*state.selected_clip, *state.second_selected_clip),
-            project);
-    }
-    if (state.selected_clip.has_value()) {
-        // Detach the ENTIRE linked cluster (handles V1 + A1 + A2 + A3... atomically!)
-        std::unordered_set<core::ClipId> group;
-        std::vector<core::ClipId> frontier = {*state.selected_clip};
-        group.insert(*state.selected_clip);
-        while (!frontier.empty()) {
-            const core::ClipId cur = frontier.back();
-            frontier.pop_back();
-            for (const auto& tr : project.tracks) {
-                for (const auto& c : tr.clips) {
-                    if (c.id == cur && c.linked_clip.has_value() &&
-                        group.insert(*c.linked_clip).second) {
-                        frontier.push_back(*c.linked_clip);
-                    } else if (c.linked_clip.has_value() && *c.linked_clip == cur &&
-                               group.insert(c.id).second) {
-                        frontier.push_back(c.id);
-                    }
-                }
-            }
-        }
-        if (group.size() <= 1) {
-            return false;
-        }
-        auto before = project.tracks;
-        for (auto& tr : project.tracks) {
-            for (auto& c : tr.clips) {
-                if (group.count(c.id) > 0) {
-                    c.linked_clip.reset();
-                }
-            }
-        }
-        return commands.execute(
-            std::make_unique<core::ProjectSnapshotCommand>("Unlink Clips", before, project.tracks),
-            project);
-    }
-    return false;
-}
-
-bool action_insert_from_media(core::Project& project, core::CommandStack& commands,
-                              TimelineViewState& state, core::MediaId media_id) {
-    const auto* media = project.find_media(media_id);
-    if (!media) {
-        return false;
-    }
-    for (const auto& track : project.tracks) {
-        if (track.type == core::TrackType::Video && !track.locked) {
-            core::Clip clip{};
-            clip.id = project.next_id();
-            clip.media_id = media->id;
-            clip.track_id = track.id;
-            clip.label = media->name;
-            clip.timeline_start = state.playhead;
-            clip.in_point = 0.0;
-            clip.out_point = media->duration;
-            state.selected_clip = clip.id;
-            return commands.execute(
-                std::make_unique<core::InsertClipCommand>(track.id, std::move(clip), state.insert_mode),
-                project);
-        }
-    }
-    return false;
-}
-
-namespace {
-
-struct ClipboardClip {
-    core::Clip clip;
-    core::TrackId orig_track_id = 0;
-    core::TrackType track_type = core::TrackType::Video;
-    double rel_offset = 0.0;
-};
-
-std::vector<ClipboardClip> g_clip_clipboard;
-
-std::unordered_set<core::ClipId> collect_selected_and_linked(const core::Project& project,
-                                                             const TimelineViewState& state) {
-    std::unordered_set<core::ClipId> out;
-    auto add_group = [&](core::ClipId id) {
-        const auto g = collect_linked_group(project, id);
-        out.insert(g.begin(), g.end());
-    };
-    if (state.selected_clip.has_value()) {
-        add_group(*state.selected_clip);
-    }
-    for (const core::ClipId sid : state.selected_clips) {
-        add_group(sid);
-    }
-    return out;
-}
-
-} // namespace
-
-bool action_toggle_disable(core::Project& project, core::CommandStack& commands,
-                           TimelineViewState& state) {
-    const auto targets = collect_selected_and_linked(project, state);
-    if (targets.empty()) return false;
-
-    bool target_enabled = false;
-    if (state.selected_clip.has_value()) {
-        if (const auto loc = project.find_clip(*state.selected_clip); loc.clip) {
-            target_enabled = !loc.clip->enabled;
-        }
-    } else {
-        for (const core::ClipId cid : targets) {
-            if (const auto loc = project.find_clip(cid); loc.clip) {
-                target_enabled = !loc.clip->enabled;
-                break;
-            }
-        }
-    }
-
-    auto before = project.tracks;
-    bool changed = false;
-    for (auto& tr : project.tracks) {
-        if (tr.locked) continue;
-        for (auto& c : tr.clips) {
-            if (targets.count(c.id) > 0 && c.enabled != target_enabled) {
-                c.enabled = target_enabled;
-                changed = true;
-            }
-        }
-    }
-    if (!changed) return false;
-    return commands.execute(
-        std::make_unique<core::ProjectSnapshotCommand>(
-            target_enabled ? "Enable Clip(s)" : "Disable Clip(s)", before, project.tracks),
-        project);
-}
-
-bool action_copy_clips(const core::Project& project, const TimelineViewState& state) {
-    const auto targets = collect_selected_and_linked(project, state);
-    if (targets.empty()) return false;
-
-    double min_start = 1e30;
-    for (const auto& tr : project.tracks) {
-        for (const auto& c : tr.clips) {
-            if (targets.count(c.id) > 0) {
-                min_start = std::min(min_start, c.timeline_start);
-            }
-        }
-    }
-    if (min_start > 1e29) return false;
-
-    g_clip_clipboard.clear();
-    for (const auto& tr : project.tracks) {
-        for (const auto& c : tr.clips) {
-            if (targets.count(c.id) > 0) {
-                g_clip_clipboard.push_back({c, tr.id, tr.type, c.timeline_start - min_start});
-            }
-        }
-    }
-    return !g_clip_clipboard.empty();
-}
-
-bool action_cut_clips(core::Project& project, core::CommandStack& commands,
-                      TimelineViewState& state) {
-    if (!action_copy_clips(project, state)) return false;
-    const auto targets = collect_selected_and_linked(project, state);
-    auto before = project.tracks;
-    bool removed = false;
-    for (auto& tr : project.tracks) {
-        if (tr.locked) continue;
-        const size_t old_sz = tr.clips.size();
-        std::erase_if(tr.clips, [&](const core::Clip& c) { return targets.count(c.id) > 0; });
-        if (tr.clips.size() != old_sz) removed = true;
-    }
-    if (!removed) return false;
-    state.clear_selection();
-    return commands.execute(
-        std::make_unique<core::ProjectSnapshotCommand>("Cut Clip(s)", before, project.tracks),
-        project);
-}
-
-bool action_paste_clips(core::Project& project, core::CommandStack& commands,
-                        TimelineViewState& state) {
-    if (g_clip_clipboard.empty()) return false;
-    auto before = project.tracks;
-    std::unordered_map<core::ClipId, core::ClipId> old_to_new;
-    std::vector<core::ClipId> new_ids;
-
-    for (const auto& entry : g_clip_clipboard) {
-        core::Track* dst = project.find_track(entry.orig_track_id);
-        if (!dst || dst->locked || dst->type != entry.track_type) {
-            dst = nullptr;
-            for (auto& tr : project.tracks) {
-                if (!tr.locked && tr.type == entry.track_type) {
-                    dst = &tr;
-                    break;
-                }
-            }
-        }
-        if (!dst) {
-            int count = 1;
-            for (const auto& tr : project.tracks) if (tr.type == entry.track_type) ++count;
-            const std::string tname = (entry.track_type == core::TrackType::Video)
-                                          ? ("V" + std::to_string(count) + "  Video")
-                                          : ("A" + std::to_string(count) + "  Audio");
-            dst = project.find_track(project.add_track(tname, entry.track_type));
-        }
-        if (!dst) continue;
-
-        core::Clip nc = entry.clip;
-        const core::ClipId old_id = nc.id;
-        nc.id = project.next_id();
-        nc.track_id = dst->id;
-        nc.timeline_start = std::max(0.0, state.playhead + entry.rel_offset);
-        old_to_new.emplace(old_id, nc.id);
-        new_ids.push_back(nc.id);
-        dst->clips.push_back(std::move(nc));
-        dst->sort_clips();
-    }
-
-    // Re-link pasted clips internally
-    for (const core::ClipId nid : new_ids) {
-        if (auto loc = project.find_clip(nid); loc.clip && loc.clip->linked_clip.has_value()) {
-            if (auto it = old_to_new.find(*loc.clip->linked_clip); it != old_to_new.end()) {
-                loc.clip->linked_clip = it->second;
-            } else {
-                loc.clip->linked_clip.reset();
-            }
-        }
-    }
-
-    if (new_ids.empty()) return false;
-    state.clear_selection();
-    for (const auto nid : new_ids) state.selected_clips.insert(nid);
-    state.selected_clip = new_ids.front();
-    return commands.execute(
-        std::make_unique<core::ProjectSnapshotCommand>("Paste Clip(s)", before, project.tracks),
-        project);
-}
-
-bool action_paste_attributes(core::Project& project, core::CommandStack& commands,
-                             TimelineViewState& state) {
-    if (g_clip_clipboard.empty()) return false;
-    const auto targets = collect_selected_and_linked(project, state);
-    if (targets.empty()) return false;
-
-    const auto& src = g_clip_clipboard.front().clip;
-    auto before = project.tracks;
-    bool changed = false;
-    for (auto& tr : project.tracks) {
-        if (tr.locked) continue;
-        for (auto& c : tr.clips) {
-            if (targets.count(c.id) > 0) {
-                c.effects = src.effects;
-                c.fade_in = src.fade_in;
-                c.fade_out = src.fade_out;
-                c.blur_strength = src.blur_strength;
-                c.vignette_strength = src.vignette_strength;
-                c.vignette_radius = src.vignette_radius;
-                c.crop_left = src.crop_left;
-                c.crop_right = src.crop_right;
-                c.crop_top = src.crop_top;
-                c.crop_bottom = src.crop_bottom;
-                c.crop_feather = src.crop_feather;
-                c.speed = src.speed;
-                c.reversed = src.reversed;
-                changed = true;
-            }
-        }
-    }
-    if (!changed) return false;
-    return commands.execute(
-        std::make_unique<core::ProjectSnapshotCommand>("Paste Attributes", before, project.tracks),
-        project);
-}
-
-bool action_duplicate_clips(core::Project& project, core::CommandStack& commands,
-                            TimelineViewState& state) {
-    const auto targets = collect_selected_and_linked(project, state);
-    if (targets.empty()) return false;
-
-    double max_end = 0.0;
-    double min_start = 1e30;
-    for (const auto& tr : project.tracks) {
-        for (const auto& c : tr.clips) {
-            if (targets.count(c.id) > 0) {
-                min_start = std::min(min_start, c.timeline_start);
-                max_end = std::max(max_end, c.timeline_end());
-            }
-        }
-    }
-    const double saved_ph = state.playhead;
-    if (!action_copy_clips(project, state)) return false;
-    state.playhead = max_end;
-    const bool ok = action_paste_clips(project, commands, state);
-    state.playhead = saved_ph;
-    return ok;
-}
-
-bool action_select_all(const core::Project& project, TimelineViewState& state) {
-    state.clear_selection();
-    for (const auto& tr : project.tracks) {
-        if (tr.locked) continue;
-        for (const auto& c : tr.clips) {
-            state.selected_clips.insert(c.id);
-            if (!state.selected_clip.has_value()) {
-                state.selected_clip = c.id;
-            }
-        }
-    }
-    return !state.selected_clips.empty();
-}
-
-void handle_timeline_shortcuts(core::Project& project,
-                               core::CommandStack& commands,
-                               TimelineViewState& state,
-                               const KeybindingManager& keybinds) {
-    const ImGuiIO& io = ImGui::GetIO();
-    if (io.WantTextInput) {
-        return;
-    }
-
-    const bool shift = io.KeyShift;
-    const double frame_step = 1.0 / std::max(1.0, project.fps);
-
-    if (keybinds.is_action_pressed("playback.toggle")) {
-        state.playing = !state.playing;
-    } else if (keybinds.is_action_pressed("edit.undo")) {
-        const auto before_pos = snapshot_clip_starts(project);
-        if (commands.undo(project)) record_clip_slide_animation(project, before_pos, state);
-    } else if (keybinds.is_action_pressed("edit.redo") || keybinds.is_action_pressed("edit.redo_alt")) {
-        const auto before_pos = snapshot_clip_starts(project);
-        if (commands.redo(project)) record_clip_slide_animation(project, before_pos, state);
-    } else if (keybinds.is_action_pressed("edit.split")) {
-        action_split(project, commands, state);
-    } else if (keybinds.is_action_pressed("edit.ripple_trim_left")) {
-        action_ripple_trim_left(project, commands, state);
-    } else if (keybinds.is_action_pressed("edit.ripple_trim_right")) {
-        action_ripple_trim_right(project, commands, state);
-    } else if (keybinds.is_action_pressed("edit.delete")) {
-        action_delete(project, commands, state, false);
-    } else if (keybinds.is_action_pressed("edit.ripple_delete")) {
-        action_delete(project, commands, state, true);
-    } else if (keybinds.is_action_pressed("edit.toggle_insert_mode")) {
-        state.insert_mode = (state.insert_mode == core::EditInsertMode::Insert)
-                                ? core::EditInsertMode::Overwrite
-                                : core::EditInsertMode::Insert;
-    } else if (keybinds.is_action_pressed("edit.toggle_ripple_scope")) {
-        state.ripple_scope = (state.ripple_scope == core::RippleScope::AllSyncedTracks)
-                                 ? core::RippleScope::CurrentTrack
-                                 : core::RippleScope::AllSyncedTracks;
-    } else if (keybinds.is_action_pressed("edit.toggle_link")) {
-        action_toggle_link(project, commands, state);
-    } else if (keybinds.is_action_pressed("edit.toggle_disable")) {
-        action_toggle_disable(project, commands, state);
-    } else if (keybinds.is_action_pressed("edit.copy")) {
-        action_copy_clips(project, state);
-    } else if (keybinds.is_action_pressed("edit.cut")) {
-        action_cut_clips(project, commands, state);
-    } else if (keybinds.is_action_pressed("edit.paste_attributes")) {
-        action_paste_attributes(project, commands, state);
-    } else if (keybinds.is_action_pressed("edit.paste")) {
-        action_paste_clips(project, commands, state);
-    } else if (keybinds.is_action_pressed("edit.duplicate")) {
-        action_duplicate_clips(project, commands, state);
-    } else if (keybinds.is_action_pressed("select.all")) {
-        action_select_all(project, state);
-    } else if (keybinds.is_action_pressed("edit.toggle_snap")) {
-        state.snap_enabled = !state.snap_enabled;
-    } else if (keybinds.is_action_pressed("edit.toggle_audio_skim")) {
-        state.audio_skim_enabled = !state.audio_skim_enabled;
-    } else if (keybinds.is_action_pressed("timeline.add_marker")) {
-        auto before = project.markers;
-        core::TimelineMarker mk{};
-        mk.id = project.next_id();
-        mk.time = std::max(0.0, state.playhead);
-        mk.color_rgba = g_default_marker_color;
-        project.markers.push_back(std::move(mk));
-        commands.execute(
-            std::make_unique<core::MarkersSnapshotCommand>("Add Marker", before, project.markers),
-            project);
-    } else if (keybinds.is_action_pressed("nav.step_back", true)) {
-        state.playhead = std::max(0.0, state.playhead - frame_step * (shift ? 10.0 : 1.0));
-        state.playhead_scrubbed = true;
-    } else if (keybinds.is_action_pressed("nav.step_fwd", true)) {
-        state.playhead = std::max(0.0, state.playhead + frame_step * (shift ? 10.0 : 1.0));
-        state.playhead_scrubbed = true;
-    } else if (keybinds.is_action_pressed("nav.home")) {
-        state.playhead = 0.0;
-        state.playhead_scrubbed = true;
-    } else if (keybinds.is_action_pressed("nav.end")) {
-        state.playhead = project.duration();
-        state.playhead_scrubbed = true;
-    } else if (keybinds.is_action_pressed("view.zoom_in")) {
-        state.pixels_per_second = std::min(240.0f, state.pixels_per_second * 1.2f);
-    } else if (keybinds.is_action_pressed("view.zoom_out")) {
-        state.pixels_per_second = std::max(12.0f, state.pixels_per_second * 0.83f);
-    } else if (keybinds.is_action_pressed("select.clear")) {
-        state.clear_selection();
-    }
-}
+using namespace detail;
 
 void draw_timeline_panel(core::Project& project,
                          core::CommandStack& commands,
@@ -850,11 +38,22 @@ void draw_timeline_panel(core::Project& project,
     const char* play_lbl = state.playing ? "Pause" : "Play";
     if (ImGui::SmallButton(btn_label(play_lbl, "playback.toggle").c_str())) {
         state.playing = !state.playing;
+        if (!state.playing) state.playback_speed = 1.0f;
     }
-    hover_tooltip("Play or pause timeline playback (Space)");
+    hover_tooltip("Play or pause timeline playback (Space / K resets speed)");
     ImGui::SameLine(0.0f, 8.0f);
     ImGui::Text("%s", format_timecode(state.playhead).c_str());
     hover_tooltip("Current playhead timecode (MM:SS.mmm)");
+    if (std::abs(state.playback_speed - 1.0f) > 0.01f || state.playing) {
+        ImGui::SameLine(0.0f, 6.0f);
+        const ImVec4 sp_col = (state.playback_speed > 1.01f)
+                                  ? ImVec4(1.0f, 0.78f, 0.25f, 1.0f)
+                                  : ((state.playback_speed < 0.99f)
+                                         ? ImVec4(0.55f, 0.78f, 1.0f, 1.0f)
+                                         : ImVec4(0.38f, 0.85f, 0.90f, 1.0f));
+        ImGui::TextColored(sp_col, (state.playback_speed >= 1.0f) ? "%.0fx" : "%.2gx", state.playback_speed);
+        hover_tooltip("Shuttle speed (J: 0.75/0.5/0.25/0.1x slower  •  K: pause & reset 1x  •  L: 2/4/8/16x faster)");
+    }
     ImGui::SameLine(0.0f, 10.0f);
     if (ImGui::SmallButton(btn_label("Split", "edit.split").c_str())) action_split(project, commands, state);
     hover_tooltip("Split selected clip (or clip under playhead) at the playhead (S)");
@@ -872,7 +71,7 @@ void draw_timeline_panel(core::Project& project,
     hover_tooltip("Ripple delete selected clip(s) and close the gap (Delete)");
     ImGui::SameLine();
     if (ImGui::SmallButton(btn_label("Link", "edit.toggle_link").c_str())) action_toggle_link(project, commands, state);
-    hover_tooltip("Link multiple selected clips or unlink a linked group (L)");
+    hover_tooltip("Link multiple selected clips or unlink a linked group (Alt+L)");
     ImGui::SameLine(0.0f, 12.0f);
     const char* ins_lbl = (state.insert_mode == core::EditInsertMode::Insert) ? "Mode: INSERT" : "Mode: OVERWRITE";
     if (ImGui::SmallButton(ins_lbl)) {
@@ -964,6 +163,11 @@ void draw_timeline_panel(core::Project& project,
 
     const float timeline_x0 = area_min.x + kHeaderWidth;
     const float timeline_w = std::max(10.0f, avail.x - kHeaderWidth);
+    if (state.scroll_to_playhead) {
+        const float target_px = static_cast<float>(state.playhead * state.pixels_per_second);
+        state.scroll_x = std::max(0.0f, target_px - timeline_w * 0.5f);
+        state.scroll_to_playhead = false;
+    }
     const float body_y0 = area_min.y + kRulerHeight;
     const float body_h = std::max(40.0f, avail.y - kRulerHeight);
     constexpr float kDividerH = 6.0f;
@@ -1031,6 +235,10 @@ void draw_timeline_panel(core::Project& project,
             }
         }
         const float wheel = ImGui::GetIO().MouseWheel;
+        const float wheel_h = ImGui::GetIO().MouseWheelH;
+        if (std::abs(wheel_h) > 1e-4f) {
+            state.scroll_x = std::max(0.0f, state.scroll_x - wheel_h * state.scroll_speed);
+        }
         if (std::abs(wheel) > 1e-4f) {
             if (ImGui::GetIO().KeyAlt || ImGui::GetIO().KeyCtrl) {
                 const float ph_screen_x =
@@ -1039,12 +247,15 @@ void draw_timeline_panel(core::Project& project,
                     std::max(0.05f, state.pixels_per_second * (wheel > 0.0f ? 1.15f : 0.87f));
                 state.scroll_x = std::max(
                     0.0f, static_cast<float>(state.playhead * state.pixels_per_second) - ph_screen_x);
-            } else if (ImGui::GetIO().KeyShift || (!in_video_pane && !in_audio_pane)) {
-                state.scroll_x = std::max(0.0f, state.scroll_x - wheel * 48.0f);
-            } else if (in_video_pane) {
-                state.video_scroll_y = std::clamp(state.video_scroll_y + wheel * 36.0f, 0.0f, max_video_scroll);
-            } else if (in_audio_pane) {
-                state.audio_scroll_y = std::clamp(state.audio_scroll_y - wheel * 36.0f, 0.0f, max_audio_scroll);
+            } else if (ImGui::GetIO().KeyShift) {
+                state.scroll_x = std::max(0.0f, state.scroll_x - wheel * state.scroll_speed);
+            } else {
+                state.scroll_x = std::max(0.0f, state.scroll_x - wheel * state.scroll_speed);
+                if (in_video_pane) {
+                    state.video_scroll_y = std::clamp(state.video_scroll_y + wheel * 36.0f, 0.0f, max_video_scroll);
+                } else if (in_audio_pane) {
+                    state.audio_scroll_y = std::clamp(state.audio_scroll_y - wheel * 36.0f, 0.0f, max_audio_scroll);
+                }
             }
         }
     }
@@ -1119,11 +330,19 @@ void draw_timeline_panel(core::Project& project,
 
     // Helper: snap candidate time to nearest clip edge / playhead within 10 px
     std::optional<double> active_snap_line;
-    auto snap_time = [&](double t, core::ClipId ignore_clip, bool include_playhead) -> double {
+    auto snap_time = [&](double t, core::ClipId ignore_clip, bool include_playhead,
+                         const std::unordered_set<core::ClipId>* ignore_set = nullptr) -> double {
+        active_snap_line.reset();
         if (!state.snap_enabled) return t;
-        const double threshold_sec = 10.0 / std::max(1.0f, state.pixels_per_second);
+        const double threshold_sec = 10.0 / std::max(0.05f, state.pixels_per_second);
         double best_t = t;
         double best_dist = threshold_sec;
+
+        auto is_ignored = [&](core::ClipId id) -> bool {
+            if (ignore_clip != 0 && id == ignore_clip) return true;
+            if (ignore_set && ignore_set->count(id) > 0) return true;
+            return false;
+        };
 
         auto try_target = [&](double target) {
             const double d = std::abs(t - target);
@@ -1134,16 +353,6 @@ void draw_timeline_panel(core::Project& project,
             }
         };
 
-        auto is_buried_edge = [&](const core::Track& tr, core::ClipId self_id, double edge_t) -> bool {
-            for (const auto& other : tr.clips) {
-                if (other.id == self_id || other.id == ignore_clip) continue;
-                if (edge_t > other.timeline_start + 1e-4 && edge_t < other.timeline_end() - 1e-4) {
-                    return true;
-                }
-            }
-            return false;
-        };
-
         try_target(0.0);
         if (include_playhead) try_target(state.playhead);
         for (const auto& mk : project.markers) {
@@ -1151,9 +360,9 @@ void draw_timeline_panel(core::Project& project,
         }
         for (const auto& tr : project.tracks) {
             for (const auto& c : tr.clips) {
-                if (c.id == ignore_clip) continue;
-                if (!is_buried_edge(tr, c.id, c.timeline_start)) try_target(c.timeline_start);
-                if (!is_buried_edge(tr, c.id, c.timeline_end())) try_target(c.timeline_end());
+                if (is_ignored(c.id)) continue;
+                try_target(c.timeline_start);
+                try_target(c.timeline_end());
 
                 // Snap playhead / clip edges to keyframes on video clips
                 auto snap_kfs = [&](const core::KeyframeTrack<float>& kt) {
@@ -1217,9 +426,9 @@ void draw_timeline_panel(core::Project& project,
     // Right-click clip context menu state
     static core::ClipId ctx_clip_id = 0;
 
-    // DaVinci-style direct waveform volume line drag state (with undo snapshot)
+    // DaVinci-style direct per-clip waveform volume line drag state (with undo snapshot)
     static bool dragging_volume = false;
-    static core::TrackId drag_vol_track_id = 0;
+    static core::ClipId drag_vol_clip_id = 0;
     static float drag_vol_y_top = 0.0f;
     static float drag_vol_y_bot = 0.0f;
     static std::vector<core::Track> drag_vol_before;
@@ -1594,29 +803,31 @@ void draw_timeline_panel(core::Project& project,
                 draw_clip_kf_markers(clip.effects.opacity);
             } else if (track.type == core::TrackType::Audio) {
                 draw_audio_waveform(dl, cmin, cmax, clip, project.find_media(clip.media_id),
-                                    track.volume, col_aud_wave);
+                                    clip.volume * track.volume, col_aud_wave);
 
-                // DaVinci-style horizontal gain line directly across the waveform (0.0..2.0)
+                // DaVinci-style horizontal per-clip gain line directly across the waveform (0.0..2.0)
                 const float gain_top = cmin.y + 16.0f;
                 const float gain_bot = cmax.y - 4.0f;
-                const float gain_norm = std::clamp(track.volume / 2.0f, 0.0f, 1.0f);
+                const float gain_norm = std::clamp(clip.volume / 2.0f, 0.0f, 1.0f);
                 const float gain_y = gain_bot - gain_norm * (gain_bot - gain_top);
                 const bool over_gain = canvas_hovered && mouse_in_pane && !scrubbing && !dragging_clip &&
                                        !dragging_divider && mouse.x >= cmin.x && mouse.x <= cmax.x &&
                                        std::abs(mouse.y - gain_y) <= 5.5f;
-                const ImU32 gain_col = (over_gain || (dragging_volume && drag_vol_track_id == track.id))
+                const ImU32 gain_col = (over_gain || (dragging_volume && drag_vol_clip_id == clip.id))
                                            ? IM_COL32(255, 255, 255, 255)
                                            : IM_COL32(255, 224, 150, 210);
                 dl->AddLine(ImVec2(cmin.x + 2.0f, gain_y), ImVec2(cmax.x - 2.0f, gain_y),
                             gain_col, over_gain ? 2.5f : 1.5f);
 
                 if (over_gain && !dragging_volume) {
-                    const float db = (track.volume > 1e-4f) ? 20.0f * std::log10(track.volume) : -96.0f;
-                    ImGui::SetTooltip("Track Volume: %.2fx (%.1f dB) — drag vertically",
-                                      track.volume, db);
+                    if (tooltips_enabled()) {
+                        const float db = (clip.volume > 1e-4f) ? 20.0f * std::log10(clip.volume) : -96.0f;
+                        ImGui::SetTooltip("Clip Volume: %.2fx (%.1f dB) — drag vertically",
+                                          clip.volume, db);
+                    }
                     if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
                         dragging_volume = true;
-                        drag_vol_track_id = track.id;
+                        drag_vol_clip_id = clip.id;
                         drag_vol_y_top = gain_top;
                         drag_vol_y_bot = gain_bot;
                         drag_vol_before = project.tracks;
@@ -2051,7 +1262,7 @@ void draw_timeline_panel(core::Project& project,
         }
         if (ImGui::MenuItem("Duplicate", "Ctrl+D")) action_duplicate_clips(project, commands, state);
         ImGui::Separator();
-        if (ImGui::MenuItem("Link / Unlink", "L")) action_toggle_link(project, commands, state);
+        if (ImGui::MenuItem("Link / Unlink", "Alt+L")) action_toggle_link(project, commands, state);
         if (ImGui::BeginMenu("Speed")) {
             auto set_sp = [&](float sp, bool rev) {
                 auto before = project.tracks;
@@ -2148,7 +1359,9 @@ void draw_timeline_panel(core::Project& project,
             const double base_edge = dragging_edge_is_right ? drag_edge_orig_end : drag_edge_orig_start;
             const double raw_t = std::max(0.0, base_edge + drag_edge_accum_delta);
             // Bypass snapping when Shift is held for exact 0.1x fine adjustment
-            const double target_t = precise ? raw_t : snap_time(raw_t, drag_edge_clip_id, true);
+            std::unordered_set<core::ClipId> edge_ignore;
+            for (const auto& eo : drag_edge_group) edge_ignore.insert(eo.id);
+            const double target_t = precise ? raw_t : snap_time(raw_t, drag_edge_clip_id, true, &edge_ignore);
             const double req_delta = target_t - base_edge;
 
             // Clamp delta consistently across all clips in the linked group
@@ -2273,19 +1486,21 @@ void draw_timeline_panel(core::Project& project,
 
     if (dragging_volume) {
         if (ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
-            if (auto* t = project.find_track(drag_vol_track_id)) {
+            if (auto loc = project.find_clip(drag_vol_clip_id); loc.clip) {
                 const float norm = std::clamp(
                     (drag_vol_y_bot - mouse.y) / std::max(1.0f, drag_vol_y_bot - drag_vol_y_top),
                     0.0f, 1.0f);
-                t->volume = norm * 2.0f;
-                const float db = (t->volume > 1e-4f) ? 20.0f * std::log10(t->volume) : -96.0f;
-                ImGui::SetTooltip("Volume: %.2fx (%.1f dB)", t->volume, db);
+                loc.clip->volume = norm * 2.0f;
+                if (tooltips_enabled()) {
+                    const float db = (loc.clip->volume > 1e-4f) ? 20.0f * std::log10(loc.clip->volume) : -96.0f;
+                    ImGui::SetTooltip("Clip Volume: %.2fx (%.1f dB)", loc.clip->volume, db);
+                }
             }
         } else {
             if (!drag_vol_before.empty()) {
                 commands.execute(
                     std::make_unique<core::ProjectSnapshotCommand>(
-                        "Track Volume", drag_vol_before, project.tracks),
+                        "Clip Volume", drag_vol_before, project.tracks),
                     project);
                 drag_vol_before.clear();
             }
@@ -2339,11 +1554,16 @@ void draw_timeline_panel(core::Project& project,
             const double dx_sec = static_cast<double>(mouse.x - drag_mouse_x0) / state.pixels_per_second;
             double raw_start = std::max(0.0, drag_start_orig + dx_sec);
             // Snap either start edge or end edge to nearby clip edges / playhead
-            const double snapped_start = snap_time(raw_start, drag_clip_id, true);
+            // (ignoring all clips in the dragged clip's linked group so it doesn't snap to itself)
+            std::unordered_set<core::ClipId> drag_ignore;
+            for (const auto gid : collect_linked_group(project, drag_clip_id)) {
+                drag_ignore.insert(gid);
+            }
+            const double snapped_start = snap_time(raw_start, drag_clip_id, true, &drag_ignore);
             if (active_snap_line.has_value()) {
                 raw_start = snapped_start;
             } else {
-                const double snapped_end = snap_time(raw_start + drag_clip_dur, drag_clip_id, true);
+                const double snapped_end = snap_time(raw_start + drag_clip_dur, drag_clip_id, true, &drag_ignore);
                 if (active_snap_line.has_value()) {
                     raw_start = std::max(0.0, snapped_end - drag_clip_dur);
                 }
@@ -3194,12 +2414,14 @@ void draw_timeline_panel(core::Project& project,
     if (move_up_idx.has_value() && *move_up_idx > 0) {
         auto before = project.tracks;
         std::swap(project.tracks[*move_up_idx], project.tracks[*move_up_idx - 1]);
+        project.renumber_default_tracks();
         commands.execute(
             std::make_unique<core::ProjectSnapshotCommand>("Move Track Up", before, project.tracks),
             project);
     } else if (move_down_idx.has_value() && *move_down_idx + 1 < project.tracks.size()) {
         auto before = project.tracks;
         std::swap(project.tracks[*move_down_idx], project.tracks[*move_down_idx + 1]);
+        project.renumber_default_tracks();
         commands.execute(
             std::make_unique<core::ProjectSnapshotCommand>("Move Track Down", before, project.tracks),
             project);
@@ -3216,6 +2438,7 @@ void draw_timeline_panel(core::Project& project,
             if (state.second_selected_clip == rc.id) state.second_selected_clip.reset();
         }
         project.tracks.erase(project.tracks.begin() + static_cast<ptrdiff_t>(*delete_track_idx));
+        project.renumber_default_tracks();
         commands.execute(
             std::make_unique<core::ProjectSnapshotCommand>("Delete Track", before, project.tracks),
             project);

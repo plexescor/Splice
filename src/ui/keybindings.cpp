@@ -50,6 +50,9 @@ KeybindingManager::KeybindingManager() {
 void KeybindingManager::reset_defaults() {
     entries_ = {
         {"playback.toggle", "Play / Pause timeline", "Playback", {ImGuiKey_Space}},
+        {"playback.shuttle_slower", "Shuttle slower (J)", "Playback", {ImGuiKey_J}},
+        {"playback.shuttle_pause", "Pause & reset speed to 1x (K)", "Playback", {ImGuiKey_K}},
+        {"playback.shuttle_faster", "Shuttle faster 1x/2x/4x/8x/16x (L)", "Playback", {ImGuiKey_L}},
         {"edit.split", "Split clip at playhead", "Editing", {ImGuiKey_S}},
         {"edit.ripple_trim_left", "Ripple delete left (until split)", "Editing", {ImGuiKey_Q}},
         {"edit.ripple_trim_right", "Ripple delete right (until next split)", "Editing", {ImGuiKey_E}},
@@ -57,7 +60,7 @@ void KeybindingManager::reset_defaults() {
         {"edit.ripple_delete", "Ripple delete (selected, else under playhead)", "Editing", {ImGuiKey_Delete}},
         {"edit.toggle_insert_mode", "Toggle Insert / Overwrite mode", "Editing", {ImGuiKey_I}},
         {"edit.toggle_ripple_scope", "Toggle Ripple scope (All / Track)", "Editing", {ImGuiKey_R}},
-        {"edit.toggle_link", "Attach / Detach A/V link", "Editing", {ImGuiKey_L}},
+        {"edit.toggle_link", "Attach / Detach A/V link", "Editing", {ImGuiKey_L, false, false, true}},
         {"edit.toggle_snap", "Toggle timeline snapping", "Editing", {ImGuiKey_N}},
         {"edit.toggle_audio_skim", "Toggle audio skimming during scrub", "Editing", {ImGuiKey_A}},
         {"timeline.add_marker", "Add marker at playhead", "Timeline View", {ImGuiKey_M}},
@@ -75,6 +78,7 @@ void KeybindingManager::reset_defaults() {
         {"nav.step_fwd", "Step playhead +1 frame", "Navigation", {ImGuiKey_RightArrow}},
         {"nav.home", "Jump playhead to start", "Navigation", {ImGuiKey_Home}},
         {"nav.end", "Jump playhead to end", "Navigation", {ImGuiKey_End}},
+        {"nav.jump_last_edit", "Jump playhead to last split/delete/Q/E", "Navigation", {ImGuiKey_GraveAccent}},
         {"view.zoom_in", "Zoom timeline in", "Timeline View", {ImGuiKey_Equal}},
         {"view.zoom_out", "Zoom timeline out", "Timeline View", {ImGuiKey_Minus}},
         {"view.preview_fullscreen", "Toggle Preview Fullscreen", "Preview", {ImGuiKey_F, true, false, false}},

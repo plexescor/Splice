@@ -3,7 +3,11 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <print>
 #include <unordered_map>
 
@@ -430,6 +434,72 @@ std::vector<float> AudioPlayer::extract_waveform_peaks(const std::string& path,
         return peaks;
     }
 
+    // Persistent disk cache keyed by {path, file_size, mtime_ns, stream_index, num_bins}
+    // so hours of footage never re-decode waveforms on re-open or re-import.
+    std::filesystem::path cache_file;
+    uint64_t src_size = 0;
+    int64_t src_mtime_ns = 0;
+    struct WaveformCacheHeader {
+        uint32_t magic = 0x57464B31u; // "WFK1"
+        uint32_t num_bins = 0;
+        int32_t stream_index = -1;
+        int32_t pad = 0;
+        uint64_t file_size = 0;
+        int64_t mtime_ns = 0;
+    };
+    {
+        std::error_code ec;
+        if (std::filesystem::exists(path, ec)) {
+            src_size = std::filesystem::file_size(path, ec);
+            const auto mt = std::filesystem::last_write_time(path, ec);
+            src_mtime_ns = static_cast<int64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(mt.time_since_epoch()).count());
+
+            std::filesystem::path cache_dir;
+            if (const char* xdg = std::getenv("XDG_CACHE_HOME"); xdg && *xdg) {
+                cache_dir = std::filesystem::path(xdg) / "splice" / "waveforms";
+            } else if (const char* home = std::getenv("HOME"); home && *home) {
+                cache_dir = std::filesystem::path(home) / ".cache" / "splice" / "waveforms";
+            } else {
+                cache_dir = std::filesystem::path("/tmp/splice_cache/waveforms");
+            }
+            std::filesystem::create_directories(cache_dir, ec);
+
+            uint64_t h = 1469598103934665603ULL;
+            auto mix = [&](const void* data, size_t n) {
+                const auto* b = static_cast<const uint8_t*>(data);
+                for (size_t i = 0; i < n; ++i) {
+                    h ^= b[i];
+                    h *= 1099511628211ULL;
+                }
+            };
+            mix(path.data(), path.size());
+            mix(&stream_index, sizeof(stream_index));
+            mix(&num_bins, sizeof(num_bins));
+            char fname[32]{};
+            std::snprintf(fname, sizeof(fname), "%016llx.wfk", static_cast<unsigned long long>(h));
+            cache_file = cache_dir / fname;
+
+            std::ifstream in(cache_file, std::ios::binary);
+            if (in.is_open()) {
+                WaveformCacheHeader hdr{};
+                if (in.read(reinterpret_cast<char*>(&hdr), sizeof(hdr)) &&
+                    hdr.magic == 0x57464B32u &&
+                    hdr.num_bins == static_cast<uint32_t>(num_bins) &&
+                    hdr.stream_index == stream_index &&
+                    hdr.file_size == src_size &&
+                    hdr.mtime_ns == src_mtime_ns) {
+                    peaks.resize(num_bins);
+                    if (in.read(reinterpret_cast<char*>(peaks.data()),
+                                static_cast<std::streamsize>(num_bins * sizeof(float)))) {
+                        return peaks;
+                    }
+                    peaks.clear();
+                }
+            }
+        }
+    }
+
     AVFormatContext* fmt_ctx = nullptr;
     if (avformat_open_input(&fmt_ctx, path.c_str(), nullptr, nullptr) < 0) {
         return peaks;
@@ -483,45 +553,102 @@ std::vector<float> AudioPlayer::extract_waveform_peaks(const std::string& path,
     const double dur = (fmt_ctx->duration != AV_NOPTS_VALUE && fmt_ctx->duration > 0)
                            ? static_cast<double>(fmt_ctx->duration) / AV_TIME_BASE
                            : 1.0;
-    const size_t total_est_samples = std::max<size_t>(num_bins, static_cast<size_t>(dur * 8000.0));
-    const size_t samples_per_bin = std::max<size_t>(1, total_est_samples / num_bins);
+    const double tb = av_q2d(st->time_base);
+    const double inv_dur_bins = static_cast<double>(num_bins) / dur;
+    constexpr double kScanRate = 8000.0;
 
     peaks.assign(num_bins, 0.0f);
     AVPacket* pkt = av_packet_alloc();
     AVFrame* frame = av_frame_alloc();
     std::vector<float> mono_buf;
-    size_t sample_cursor = 0;
+    double fallback_pts_sec = 0.0;
     float global_max = 1e-4f;
-    const size_t max_scan_samples = 8000 * 600; // up to 10 min at 8 kHz scan rate
 
-    while (av_read_frame(fmt_ctx, pkt) >= 0 && sample_cursor < max_scan_samples) {
-        if (pkt->stream_index == audio_idx && avcodec_send_packet(ctx, pkt) >= 0) {
-            while (avcodec_receive_frame(ctx, frame) == 0) {
-                const int out_n = av_rescale_rnd(
-                    swr_get_delay(swr, ctx->sample_rate) + frame->nb_samples,
-                    8000, ctx->sample_rate, AV_ROUND_UP);
-                if (out_n > 0) {
-                    mono_buf.resize(static_cast<size_t>(out_n));
-                    uint8_t* dst[1] = {reinterpret_cast<uint8_t*>(mono_buf.data())};
-                    const int conv = swr_convert(
-                        swr, dst, out_n,
-                        const_cast<const uint8_t**>(frame->data), frame->nb_samples);
-                    for (int i = 0; i < conv; ++i) {
-                        const float a = std::abs(mono_buf[static_cast<size_t>(i)]);
-                        const size_t bin = std::min(num_bins - 1, sample_cursor / samples_per_bin);
-                        if (a > peaks[bin]) peaks[bin] = a;
-                        if (a > global_max) global_max = a;
-                        ++sample_cursor;
-                    }
+    auto accumulate_samples = [&](const float* samples, int count, double start_sec) {
+        for (int i = 0; i < count; ++i) {
+            const double t_sec = start_sec + static_cast<double>(i) / kScanRate;
+            if (t_sec < 0.0) continue;
+            const double bin_f = t_sec * inv_dur_bins;
+            if (bin_f >= static_cast<double>(num_bins)) continue;
+            const size_t bin = static_cast<size_t>(bin_f);
+            const float a = std::abs(samples[i]);
+            if (a > peaks[bin]) peaks[bin] = a;
+            if (a > global_max) global_max = a;
+        }
+        fallback_pts_sec = start_sec + static_cast<double>(count) / kScanRate;
+    };
+
+    auto drain_decoded_frames = [&]() {
+        while (avcodec_receive_frame(ctx, frame) == 0) {
+            const int64_t delay_samples = swr_get_delay(swr, static_cast<int64_t>(kScanRate));
+            const int out_n = av_rescale_rnd(
+                swr_get_delay(swr, ctx->sample_rate) + frame->nb_samples,
+                static_cast<int64_t>(kScanRate), ctx->sample_rate, AV_ROUND_UP);
+            if (out_n > 0) {
+                mono_buf.resize(static_cast<size_t>(out_n));
+                uint8_t* dst[1] = {reinterpret_cast<uint8_t*>(mono_buf.data())};
+                const int conv = swr_convert(
+                    swr, dst, out_n,
+                    const_cast<const uint8_t**>(frame->data), frame->nb_samples);
+                if (conv > 0) {
+                    const double start_sec =
+                        (frame->best_effort_timestamp != AV_NOPTS_VALUE)
+                            ? (static_cast<double>(frame->best_effort_timestamp) * tb -
+                               static_cast<double>(delay_samples) / kScanRate)
+                            : fallback_pts_sec;
+                    accumulate_samples(mono_buf.data(), conv, start_sec);
                 }
-                av_frame_unref(frame);
             }
+            av_frame_unref(frame);
+        }
+    };
+
+    while (av_read_frame(fmt_ctx, pkt) >= 0) {
+        if (pkt->stream_index == audio_idx && avcodec_send_packet(ctx, pkt) >= 0) {
+            drain_decoded_frames();
         }
         av_packet_unref(pkt);
     }
 
+    // Flush decoder and resampler so tail samples are included
+    if (avcodec_send_packet(ctx, nullptr) >= 0) {
+        drain_decoded_frames();
+    }
+    for (;;) {
+        const int out_n = static_cast<int>(swr_get_delay(swr, static_cast<int64_t>(kScanRate))) + 256;
+        mono_buf.resize(static_cast<size_t>(out_n));
+        uint8_t* dst[1] = {reinterpret_cast<uint8_t*>(mono_buf.data())};
+        const int conv = swr_convert(swr, dst, out_n, nullptr, 0);
+        if (conv <= 0) break;
+        accumulate_samples(mono_buf.data(), conv, fallback_pts_sec);
+    }
+
     for (float& p : peaks) {
         p = std::clamp(p / global_max, 0.02f, 1.0f);
+    }
+
+    if (!cache_file.empty() && peaks.size() == num_bins) {
+        std::error_code ec;
+        std::filesystem::path tmp_file = cache_file;
+        tmp_file += ".tmp";
+        std::ofstream out(tmp_file, std::ios::binary | std::ios::trunc);
+        if (out.is_open()) {
+            WaveformCacheHeader hdr{};
+            hdr.magic = 0x57464B32u;
+            hdr.num_bins = static_cast<uint32_t>(num_bins);
+            hdr.stream_index = stream_index;
+            hdr.file_size = src_size;
+            hdr.mtime_ns = src_mtime_ns;
+            out.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+            out.write(reinterpret_cast<const char*>(peaks.data()),
+                      static_cast<std::streamsize>(num_bins * sizeof(float)));
+            out.close();
+            if (out.good()) {
+                std::filesystem::rename(tmp_file, cache_file, ec);
+            } else {
+                std::filesystem::remove(tmp_file, ec);
+            }
+        }
     }
 
     av_frame_free(&frame);

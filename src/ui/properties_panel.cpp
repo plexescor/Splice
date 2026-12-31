@@ -675,6 +675,21 @@ PropertiesPanelResult draw_properties_panel(core::Project& project,
     } else {
         // Audio-clip specific Inspector (all changes undoable via ProjectSnapshotCommand)
         ImGui::SeparatorText("Audio");
+        const float cdb = (clip.volume > 1e-4f) ? 20.0f * std::log10(clip.volume) : -96.0f;
+        char cvol_fmt[32]{};
+        std::snprintf(cvol_fmt, sizeof(cvol_fmt), "%.2fx (%.1f dB)", clip.volume, cdb);
+        static std::vector<core::Track> clip_vol_before;
+        const auto cvres = precision_slider_float("Clip Volume", &clip.volume, 0.0f, 2.0f, cvol_fmt);
+        if (cvres.drag_started) clip_vol_before = project.tracks;
+        if (cvres.drag_ended && !clip_vol_before.empty()) {
+            commands.execute(
+                std::make_unique<core::ProjectSnapshotCommand>(
+                    "Clip Volume", clip_vol_before, project.tracks),
+                project);
+            clip_vol_before.clear();
+        }
+        hover_tooltip("Volume multiplier for THIS clip only (does not affect other clips on the track)");
+
         const float db = (track.volume > 1e-4f) ? 20.0f * std::log10(track.volume) : -96.0f;
         char vol_fmt[32]{};
         std::snprintf(vol_fmt, sizeof(vol_fmt), "%.2fx (%.1f dB)", track.volume, db);

@@ -107,7 +107,44 @@ TrackId Project::add_track(std::string name, TrackType type) {
         // Audio tracks grow downwards: A1 below video, highest number at the bottom.
         tracks.push_back(std::move(t));
     }
+    renumber_default_tracks();
     return id;
+}
+
+void Project::renumber_default_tracks() {
+    auto is_default_name = [](std::string_view name, char prefix, std::string_view suffix) -> bool {
+        if (name.size() < 2 + suffix.size()) return false;
+        if (name.front() != prefix) return false;
+        if (name.substr(name.size() - suffix.size()) != suffix) return false;
+        const std::string_view digits = name.substr(1, name.size() - 1 - suffix.size());
+        if (digits.empty()) return false;
+        for (char ch : digits) {
+            if (ch < '0' || ch > '9') return false;
+        }
+        return true;
+    };
+
+    // Video tracks: bottom-to-top (V1 right above audio, V2 above V1, ...)
+    int v_num = 1;
+    for (auto it = tracks.rbegin(); it != tracks.rend(); ++it) {
+        if (it->type != TrackType::Video) continue;
+        if (is_default_name(it->name, 'V', "  Video") ||
+            is_default_name(it->name, 'V', " Video")) {
+            it->name = "V" + std::to_string(v_num) + "  Video";
+        }
+        ++v_num;
+    }
+
+    // Audio tracks: top-to-bottom (A1 right below video, A2 below A1, ...)
+    int a_num = 1;
+    for (auto& t : tracks) {
+        if (t.type != TrackType::Audio) continue;
+        if (is_default_name(t.name, 'A', "  Audio") ||
+            is_default_name(t.name, 'A', " Audio")) {
+            t.name = "A" + std::to_string(a_num) + "  Audio";
+        }
+        ++a_num;
+    }
 }
 
 const MediaItem* Project::find_media(MediaId id) const noexcept {

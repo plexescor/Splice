@@ -208,6 +208,9 @@ struct Clip {
     float chroma_smoothness = 0.10f; // 0.0..0.5
     float chroma_spill = 0.50f;      // 0.0..1.0
 
+    // Per-clip audio gain multiplier (0.0..2.0, multiplied with Track::volume)
+    float volume = 1.0f;
+
     [[nodiscard]] bool is_generator() const noexcept { return kind != ClipKind::Media; }
     [[nodiscard]] bool is_adjustment_layer() const noexcept { return kind == ClipKind::AdjustmentLayer; }
 
@@ -310,6 +313,7 @@ struct Project {
 
     MediaId add_media(MediaItem item);
     TrackId add_track(std::string name, TrackType type);
+    void renumber_default_tracks();
 
     [[nodiscard]] const MediaItem* find_media(MediaId id) const noexcept;
     [[nodiscard]] Track* find_track(TrackId id) noexcept;

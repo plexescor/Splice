@@ -76,6 +76,9 @@ All shortcuts can be viewed and rebound live in the **Shortcuts** panel (saved t
 | Shortcut | Action |
 |---|---|
 | `Space` | Play / Pause |
+| `J` | Shuttle slower (`0.75x`, `0.5x`, `0.25x`, `0.1x`) |
+| `K` | Pause & reset playback speed to `1x` |
+| `L` | Shuttle faster (`1x`, `2x`, `4x`, `8x`, `16x`) |
 | `S` | Split clip at playhead |
 | `Q` | Ripple delete left (to previous split / start) |
 | `E` | Ripple delete right (to next split / end) |
@@ -83,7 +86,12 @@ All shortcuts can be viewed and rebound live in the **Shortcuts** panel (saved t
 | `Delete` | Ripple delete selected clip (or all under playhead) |
 | `I` | Toggle Insert / Overwrite mode |
 | `R` | Toggle Ripple scope (All Synced / Current Track) |
-| `L` | Attach / Detach A/V link |
+| `Alt+L` | Attach / Detach A/V link |
+| `N` | Toggle timeline snapping |
+| `A` | Toggle audio skimming during scrub |
+| `M` | Drop marker at playhead |
+| `D` | Enable / Disable selected clip(s) |
+| `` ` `` | Jump playhead to last split / delete / Q / E |
 | `Ctrl+Z` | Undo |
 | `Ctrl+Shift+Z` / `Ctrl+Y` | Redo |
 | `Left` / `Right` | Step playhead ±1 frame (`Shift` for ±10 frames in timeline, ±5 s in Preview Fullscreen) |

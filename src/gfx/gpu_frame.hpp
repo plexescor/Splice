@@ -58,6 +58,8 @@ public:
 
     [[nodiscard]] bool is_valid() const noexcept { return image_ != VK_NULL_HANDLE; }
     [[nodiscard]] VkImage image() const noexcept { return image_; }
+    [[nodiscard]] VkImage uv_image() const noexcept { return uv_image_; }
+    [[nodiscard]] bool is_split_nv12() const noexcept { return uv_image_ != VK_NULL_HANDLE; }
     [[nodiscard]] VkImageView view() const noexcept { return view_; }
     [[nodiscard]] VkFormat format() const noexcept { return format_; }
     [[nodiscard]] VkImageTiling tiling() const noexcept { return tiling_; }
@@ -91,6 +93,10 @@ private:
     // Populated for LinearMappedFallback
     VmaAllocation allocation_ = nullptr;
     VmaAllocationInfo alloc_info_{};
+    // Optional UV plane (R8G8_UNORM, w/2 x h/2) for direct GPU NV12 -> RGBA8 conversion
+    VkImage uv_image_ = VK_NULL_HANDLE;
+    VmaAllocation uv_allocation_ = nullptr;
+    VmaAllocationInfo uv_alloc_info_{};
 
     VkFormat format_ = VK_FORMAT_UNDEFINED;
     VkImageTiling tiling_ = VK_IMAGE_TILING_OPTIMAL;

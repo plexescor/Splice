@@ -234,12 +234,19 @@ bool RippleDeleteCommand::execute(Project& project) {
         }
     }
 
+    std::unordered_set<TrackId> affected_tracks;
+    affected_tracks.insert(primary_track_id);
+
     if (include_linked_) {
         for (auto& tr : project.tracks) {
             if (tr.locked) continue;
+            const size_t before_sz = tr.clips.size();
             std::erase_if(tr.clips, [&](const Clip& c) {
                 return linked_group.count(c.id) > 0;
             });
+            if (tr.clips.size() != before_sz) {
+                affected_tracks.insert(tr.id);
+            }
         }
     } else {
         loc.track->clips.erase(loc.track->clips.begin() + static_cast<ptrdiff_t>(loc.clip_index));
@@ -258,7 +265,7 @@ bool RippleDeleteCommand::execute(Project& project) {
     for (auto& track : project.tracks) {
         const bool should_shift =
             (scope_ == RippleScope::CurrentTrack)
-                ? (track.id == primary_track_id)
+                ? (affected_tracks.count(track.id) > 0)
                 : (!track.locked && track.sync_locked);
         if (!should_shift) {
             continue;

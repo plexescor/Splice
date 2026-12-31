@@ -29,7 +29,9 @@ extern "C" {
 #include "core/timeline.hpp"
 #include "gfx/compute_pipeline.hpp"
 #include "gfx/font_registry.hpp"
+#include "app/cli_verify.hpp"
 #include "gfx/gpu_frame.hpp"
+#include "gfx/nv12_lru_cache.hpp"
 #include "gfx/gpu_frame_cache.hpp"
 #include "gfx/thumbnail_cache.hpp"
 #include "gfx/vulkan_context.hpp"
@@ -93,162 +95,6 @@ SDL_HitTestResult SDLCALL titlebar_hit_test(SDL_Window* win, const SDL_Point* ar
         return SDL_HITTEST_DRAGGABLE;
     }
     return SDL_HITTEST_NORMAL;
-}
-
-double compute_psnr_rgba(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
-    if (a.size() != b.size() || a.empty()) return 0.0;
-    double mse = 0.0;
-    size_t count = 0;
-    for (size_t i = 0; i < a.size(); i += 4) {
-        for (int c = 0; c < 3; ++c) {
-            const double d = static_cast<double>(a[i + c]) - static_cast<double>(b[i + c]);
-            mse += d * d;
-            ++count;
-        }
-    }
-    mse /= static_cast<double>(count);
-    if (mse < 1e-9) return 99.0;
-    return 10.0 * std::log10((255.0 * 255.0) / mse);
-}
-
-int run_stage12_verify(const std::string& input_path,
-                       const std::string& hw_out,
-                       const std::string& sw_out,
-                       int num_frames,
-                       splice::media::ExportVideoCodec codec) {
-    std::println("\n=== Stage 12 Verification: VAAPI Hardware Encode vs Software Reference ===");
-
-    splice::gfx::VulkanContext vk;
-    if (!vk.initialize("Splice — Stage 12 Export Verify", 640, 360)) {
-        std::println(stderr, "Vulkan init failed: {}", vk.last_error());
-        return 1;
-    }
-
-    std::string err;
-    splice::gfx::ComputePipeline compute;
-    if (!compute.initialize(vk, SPLICE_SHADER_DIR, &err)) {
-        std::println(stderr, "ComputePipeline init failed: {}", err);
-        return 1;
-    }
-
-    splice::media::MediaDecoder decoder;
-    if (!decoder.open(input_path, true)) {
-        std::println(stderr, "Decoder open failed: {}", decoder.last_error());
-        return 1;
-    }
-
-    const int w = decoder.video_width();
-    const int h = decoder.video_height();
-    const int fps = 60;
-
-    splice::media::ExportConfig hw_cfg{};
-    hw_cfg.output_path = hw_out;
-    hw_cfg.width = w;
-    hw_cfg.height = h;
-    hw_cfg.fps = fps;
-    hw_cfg.codec = codec;
-    hw_cfg.prefer_vaapi = true;
-
-    splice::media::ExportConfig sw_cfg = hw_cfg;
-    sw_cfg.output_path = sw_out;
-    sw_cfg.prefer_vaapi = false;
-
-    splice::media::MediaEncoder hw_enc;
-    splice::media::MediaEncoder sw_enc;
-    if (!hw_enc.open(hw_cfg)) {
-        std::println(stderr, "HW encoder open failed: {}", hw_enc.last_error());
-        return 1;
-    }
-    if (!sw_enc.open(sw_cfg)) {
-        std::println(stderr, "SW encoder open failed: {}", sw_enc.last_error());
-        return 1;
-    }
-
-    splice::gfx::RenderTarget transformed, base, composited;
-    transformed.create(vk, static_cast<uint32_t>(w), static_cast<uint32_t>(h), &err);
-    base.create(vk, static_cast<uint32_t>(w), static_cast<uint32_t>(h), &err);
-    composited.create(vk, static_cast<uint32_t>(w), static_cast<uint32_t>(h), &err);
-    base.clear_cpu(0, 0, 0, 255);
-
-    decoder.seek_seconds(5.0, true, nullptr);
-    AVFrame* raw = av_frame_alloc();
-    std::vector<uint8_t> rgba;
-    int encoded = 0;
-
-    for (int i = 0; i < num_frames; ++i) {
-        splice::media::DecodedFrameInfo info{};
-        if (!decoder.decode_next_video_frame(raw, &info, false)) {
-            break;
-        }
-        splice::gfx::GpuFrame src;
-        bool ok = false;
-        if (raw->format == AV_PIX_FMT_VAAPI) {
-            ok = src.import_vaapi_frame_dmabuf(vk, raw, info.pts_seconds, &err);
-        } else {
-            VkResult vr = VK_SUCCESS;
-            ok = src.upload_cpu_frame_linear_mapped(vk, raw, info.pts_seconds, &vr, &err);
-        }
-        av_frame_unref(raw);
-        if (!ok) {
-            std::println(stderr, "Frame import failed at {}: {}", i, err);
-            break;
-        }
-
-        splice::gfx::TransformColorParams tc{};
-        splice::gfx::CompositeParams cp{};
-        compute.run_transform_color(src, transformed, tc, &err);
-        compute.run_composite(base, transformed, composited, cp, &err);
-
-        if (!composited.readback_rgba(rgba, &err)) {
-            std::println(stderr, "Readback failed: {}", err);
-            break;
-        }
-        hw_enc.encode_rgba_frame(rgba.data(), w * 4, i);
-        sw_enc.encode_rgba_frame(rgba.data(), w * 4, i);
-        ++encoded;
-    }
-    av_frame_free(&raw);
-
-    const double dur = static_cast<double>(encoded) / fps;
-    hw_enc.write_silent_audio_up_to(dur);
-    sw_enc.write_silent_audio_up_to(dur);
-
-    const std::string hw_name = hw_enc.video_encoder_name();
-    const std::string sw_name = sw_enc.video_encoder_name();
-    const auto hw_path = hw_enc.video_encode_path();
-    hw_enc.finalize();
-    sw_enc.finalize();
-
-    const auto hw_size = std::filesystem::file_size(hw_out);
-    const auto sw_size = std::filesystem::file_size(sw_out);
-    std::println("[stage12] Encoded {} frame(s) ({:.2f}s):", encoded, dur);
-    std::println("  HW: {} ({}) -> {} ({} bytes)",
-                 hw_name, splice::media::encode_path_name(hw_path), hw_out, hw_size);
-    std::println("  SW: {} (Software reference) -> {} ({} bytes)",
-                 sw_name, sw_out, sw_size);
-
-    // Compare first decoded frame of HW output vs SW output for PSNR
-    splice::media::MediaDecoder d_hw, d_sw;
-    if (d_hw.open(hw_out, false) && d_sw.open(sw_out, false)) {
-        AVFrame* f_hw = av_frame_alloc();
-        AVFrame* f_sw = av_frame_alloc();
-        if (d_hw.decode_next_video_frame(f_hw, nullptr, false) &&
-            d_sw.decode_next_video_frame(f_sw, nullptr, false)) {
-            splice::gfx::GpuFrame g_hw, g_sw;
-            VkResult vr = VK_SUCCESS;
-            g_hw.upload_cpu_frame_linear_mapped(vk, f_hw, 0.0, &vr, &err);
-            g_sw.upload_cpu_frame_linear_mapped(vk, f_sw, 0.0, &vr, &err);
-            std::vector<uint8_t> r_hw, r_sw;
-            g_hw.readback_to_rgba(vk, r_hw, &err);
-            g_sw.readback_to_rgba(vk, r_sw, &err);
-            const double psnr = compute_psnr_rgba(r_hw, r_sw);
-            std::println("[stage12] HW vs SW frame 0 PSNR: {:.2f} dB", psnr);
-        }
-        av_frame_free(&f_hw);
-        av_frame_free(&f_sw);
-    }
-
-    return 0;
 }
 
 int run_splice_app(const std::string& media_path, int max_frames) {
@@ -442,6 +288,31 @@ int run_splice_app(const std::string& media_path, int max_frames) {
     };
     ProjectLoadJob proj_load_job;
 
+    // Non-blocking background media importer (keeps UI at 60 FPS while probing
+    // container metadata and extracting per-stream audio waveforms for hours of footage!)
+    struct MediaImportJob {
+        bool active = false;
+        bool place_on_timeline = false;
+        std::atomic<bool> done{false};
+        std::atomic<bool> ok{false};
+        std::atomic<float> progress{0.0f};
+        std::mutex mtx;
+        std::string status_text;
+        std::string error_text;
+        std::string path;
+        splice::core::MediaItem item{};
+        std::vector<splice::media::AudioStreamInfo> audio_streams;
+        std::deque<std::pair<std::string, bool>> queue;
+        std::thread worker;
+
+        void join_if_needed() {
+            if (worker.joinable()) {
+                worker.join();
+            }
+        }
+    };
+    MediaImportJob media_import_job;
+
     // Real SDL3 Audio playback (PipeWire/PulseAudio/ALSA via 48 kHz float32)
     splice::media::AudioPlayer audio_player;
     std::string audio_err;
@@ -497,6 +368,7 @@ int run_splice_app(const std::string& media_path, int max_frames) {
     splice::gfx::RenderTarget transformed, base, comp_ping, composited;
     splice::gfx::RenderTarget export_nv12_y, export_nv12_uv;
     splice::media::AsyncVideoDecoder async_decoder;
+    splice::media::AsyncVideoDecoder async_partner_decoder; // 2nd background decode thread for Cross Dissolve
     std::unordered_map<splice::core::TrackId, splice::media::MediaDecoder> layer_decoders;
     std::unordered_map<splice::core::TrackId, double> layer_last_pts;
     std::unordered_map<splice::core::TrackId, splice::core::ClipId> layer_last_clip_id;
@@ -538,72 +410,7 @@ int run_splice_app(const std::string& media_path, int max_frames) {
     };
     std::unordered_map<splice::core::ClipId, CachedGenFrame> gen_gpu_cache;
 
-    // Lazy LRU VRAM-backed NV12 Frame Cache (stored directly as VMA GpuFrame objects
-    // on the Vulkan GPU heap so usage shows under GPU Memory/VRAM, NOT CPU heap RAM!).
-    struct CachedNv12Frame {
-        std::string key;
-        double pts_sec = 0.0;
-        size_t alloc_bytes = 0;
-        splice::gfx::GpuFrame gpu;
-    };
-    struct Nv12LruCache {
-        std::list<CachedNv12Frame> lru;
-        std::unordered_map<std::string, std::list<CachedNv12Frame>::iterator> map;
-        size_t used_bytes = 0;
-
-        static std::string make_key(const std::string& path, double pts_sec, double fps) {
-            const int64_t fidx = static_cast<int64_t>(std::llround(std::max(0.0, pts_sec) * std::max(1.0, fps)));
-            return path + "#" + std::to_string(fidx);
-        }
-
-        const CachedNv12Frame* get(const std::string& key) {
-            auto it = map.find(key);
-            if (it == map.end()) return nullptr;
-            lru.splice(lru.begin(), lru, it->second);
-            return &(*it->second);
-        }
-
-        void put_from_sw_frame(splice::gfx::VulkanContext& vctx,
-                               const std::string& key,
-                               const AVFrame* sw,
-                               double pts_sec,
-                               size_t max_bytes) {
-            if (!sw || max_bytes == 0 || sw->format != AV_PIX_FMT_NV12 || sw->width <= 0 || sw->height <= 0) {
-                return;
-            }
-            const size_t approx_total = static_cast<size_t>(sw->width) * static_cast<size_t>(sw->height) * 3 / 2;
-            if (approx_total == 0 || approx_total > max_bytes) return;
-
-            if (auto it = map.find(key); it != map.end()) {
-                used_bytes -= it->second->alloc_bytes;
-                lru.erase(it->second);
-                map.erase(it);
-            }
-            while (!lru.empty() && used_bytes + approx_total > max_bytes) {
-                used_bytes -= lru.back().alloc_bytes;
-                map.erase(lru.back().key);
-                lru.pop_back();
-            }
-            CachedNv12Frame entry{};
-            entry.key = key;
-            entry.pts_sec = pts_sec;
-            VkResult vr = VK_SUCCESS;
-            std::string uerr;
-            if (!entry.gpu.upload_cpu_frame_linear_mapped(vctx, sw, pts_sec, &vr, &uerr)) {
-                return;
-            }
-            entry.alloc_bytes = std::max(approx_total, static_cast<size_t>(entry.gpu.approx_bytes()));
-            used_bytes += entry.alloc_bytes;
-            lru.push_front(std::move(entry));
-            map[key] = lru.begin();
-        }
-
-        void clear() {
-            lru.clear();
-            map.clear();
-            used_bytes = 0;
-        }
-    };
+    using splice::gfx::Nv12LruCache;
     Nv12LruCache frame_cache;
 
     auto query_total_vram_bytes = [&]() -> uint64_t {
@@ -654,6 +461,7 @@ int run_splice_app(const std::string& media_path, int max_frames) {
             }
         }
         if (!ok) {
+            std::println(stderr, "[preview-err] import_decoded_frame failed: fmt={} err={}", raw->format, err);
             return false;
         }
 
@@ -729,53 +537,101 @@ int run_splice_app(const std::string& media_path, int max_frames) {
         return false;
     };
 
-    auto import_media_file = [&](const std::string& path, bool place_on_timeline) -> bool {
-        if (path.empty() || !std::filesystem::exists(path)) {
-            status_toast = "File not found: " + path;
-            return false;
-        }
-        splice::media::MediaDecoder probe;
-        if (!probe.open(path, true)) {
-            status_toast = "Unsupported media: " + path;
-            return false;
-        }
-        const bool is_img = splice::core::is_still_image_path(path);
-        const double dur = is_img ? 5.0 : std::max(0.5, probe.duration_seconds());
-        const bool has_v = probe.has_video();
-        const int vw = probe.video_width();
-        const int vh = probe.video_height();
-        probe.close();
-
-        // Discover ALL audio streams (e.g. OBS recordings with Desktop + Mic/Aux tracks)
-        const auto audio_streams = is_img
-                                       ? std::vector<splice::media::AudioStreamInfo>{}
-                                       : splice::media::AudioPlayer::probe_audio_streams(path);
-        const bool has_a = !audio_streams.empty();
-
-        std::vector<std::pair<int, std::vector<float>>> stream_peaks;
-        std::vector<float> first_peaks;
-        const size_t wave_bins = std::clamp(
-            static_cast<size_t>(dur * 100.0), size_t{2048}, size_t{65536});
-        for (size_t i = 0; i < audio_streams.size(); ++i) {
-            auto p = splice::media::AudioPlayer::extract_waveform_peaks(
-                path, wave_bins, audio_streams[i].stream_index);
-            if (i == 0) first_peaks = p;
-            stream_peaks.emplace_back(audio_streams[i].stream_index, std::move(p));
-        }
-
+    auto start_next_media_import = [&]() {
+        if (media_import_job.active || media_import_job.queue.empty()) return;
+        const auto [path, place] = media_import_job.queue.front();
+        media_import_job.queue.pop_front();
+        media_import_job.join_if_needed();
+        media_import_job.active = true;
+        media_import_job.place_on_timeline = place;
+        media_import_job.path = path;
+        media_import_job.done.store(false);
+        media_import_job.ok.store(false);
+        media_import_job.progress.store(0.05f);
+        media_import_job.item = splice::core::MediaItem{};
+        media_import_job.audio_streams.clear();
         const std::string fname = std::filesystem::path(path).filename().string();
-        splice::core::MediaItem item{};
-        item.name = fname;
-        item.path = path;
-        item.duration = dur;
-        item.width = vw;
-        item.height = vh;
-        item.fps = 60.0;
-        item.has_video = has_v;
-        item.has_audio = has_a;
-        item.audio_stream_count = static_cast<int>(audio_streams.size());
-        item.audio_peaks = std::move(first_peaks);
-        item.audio_stream_peaks = std::move(stream_peaks);
+        {
+            std::lock_guard<std::mutex> lk(media_import_job.mtx);
+            media_import_job.status_text = "Probing " + fname + "...";
+            media_import_job.error_text.clear();
+        }
+        media_import_job.worker = std::thread([&, path, fname]() {
+            splice::media::MediaDecoder probe;
+            if (!probe.open(path, true)) {
+                {
+                    std::lock_guard<std::mutex> lk(media_import_job.mtx);
+                    media_import_job.error_text = "Unsupported media: " + path;
+                }
+                media_import_job.ok.store(false);
+                media_import_job.progress.store(1.0f);
+                media_import_job.done.store(true, std::memory_order_release);
+                return;
+            }
+            const bool is_img = splice::core::is_still_image_path(path);
+            const double dur = is_img ? 5.0 : std::max(0.5, probe.duration_seconds());
+            const bool has_v = probe.has_video();
+            const int vw = probe.video_width();
+            const int vh = probe.video_height();
+            probe.close();
+            media_import_job.progress.store(0.12f);
+
+            const auto audio_streams = is_img
+                                           ? std::vector<splice::media::AudioStreamInfo>{}
+                                           : splice::media::AudioPlayer::probe_audio_streams(path);
+            const bool has_a = !audio_streams.empty();
+            media_import_job.progress.store(0.20f);
+
+            std::vector<std::pair<int, std::vector<float>>> stream_peaks;
+            std::vector<float> first_peaks;
+            const size_t wave_bins = std::clamp(
+                static_cast<size_t>(dur * 100.0), size_t{2048}, size_t{65536});
+            for (size_t i = 0; i < audio_streams.size(); ++i) {
+                {
+                    std::lock_guard<std::mutex> lk(media_import_job.mtx);
+                    media_import_job.status_text =
+                        "Extracting waveform " + std::to_string(i + 1) + "/" +
+                        std::to_string(audio_streams.size()) + " for " + fname + "...";
+                }
+                auto p = splice::media::AudioPlayer::extract_waveform_peaks(
+                    path, wave_bins, audio_streams[i].stream_index);
+                if (i == 0) first_peaks = p;
+                stream_peaks.emplace_back(audio_streams[i].stream_index, std::move(p));
+                const float frac = static_cast<float>(i + 1) /
+                                   static_cast<float>(std::max<size_t>(1, audio_streams.size()));
+                media_import_job.progress.store(0.20f + frac * 0.78f);
+            }
+
+            splice::core::MediaItem item{};
+            item.name = fname;
+            item.path = path;
+            item.duration = dur;
+            item.width = vw;
+            item.height = vh;
+            item.fps = 60.0;
+            item.has_video = has_v;
+            item.has_audio = has_a;
+            item.audio_stream_count = static_cast<int>(audio_streams.size());
+            item.audio_peaks = std::move(first_peaks);
+            item.audio_stream_peaks = std::move(stream_peaks);
+
+            media_import_job.item = std::move(item);
+            media_import_job.audio_streams = std::move(audio_streams);
+            media_import_job.ok.store(true);
+            media_import_job.progress.store(1.0f);
+            media_import_job.done.store(true, std::memory_order_release);
+        });
+    };
+
+    auto finalize_media_import = [&](splice::core::MediaItem item,
+                                     const std::vector<splice::media::AudioStreamInfo>& audio_streams,
+                                     bool place_on_timeline) {
+        const std::string path = item.path;
+        const std::string fname = item.name;
+        const double dur = item.duration;
+        const bool has_v = item.has_video;
+        const int vw = item.width;
+        const int vh = item.height;
         const auto media_id = project.add_media(std::move(item));
 
         if (place_on_timeline) {
@@ -818,7 +674,6 @@ int run_splice_app(const std::string& media_path, int max_frames) {
             }
 
             // Place EVERY audio stream on its own track (A1, A2, A3...)
-            std::vector<std::pair<splice::core::TrackId, splice::core::Clip>> audio_clips;
             for (size_t i = 0; i < audio_streams.size(); ++i) {
                 const auto& as = audio_streams[i];
                 const auto ta = find_or_create_track(splice::core::TrackType::Audio);
@@ -832,7 +687,6 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                     if (i == 0) vc.linked_clip = ac.id;
                     ac.linked_clip = *new_v_id;
                 }
-                // Reserve track by inserting right away so the next audio stream picks a separate track
                 cmd_stack.execute(std::make_unique<splice::core::InsertClipCommand>(
                                       ta, std::move(ac), tl_state.insert_mode),
                                   project);
@@ -853,6 +707,15 @@ int run_splice_app(const std::string& media_path, int max_frames) {
         status_toast = "Imported " + fname;
         std::println("[import] {} ({}x{}, {:.2f}s, V={} A={} tracks)",
                      fname, vw, vh, dur, has_v ? "Y" : "N", audio_streams.size());
+    };
+
+    auto import_media_file = [&](const std::string& path, bool place_on_timeline) -> bool {
+        if (path.empty() || !std::filesystem::exists(path)) {
+            status_toast = "File not found: " + path;
+            return false;
+        }
+        media_import_job.queue.emplace_back(path, place_on_timeline);
+        start_next_media_import();
         return true;
     };
 
@@ -1245,6 +1108,9 @@ int run_splice_app(const std::string& media_path, int max_frames) {
     bool multi_await_scrub_frame = false;
     uint64_t multi_last_seek_ns = 0;
     double multi_last_seek_target = -1.0;
+    std::unordered_map<splice::core::TrackId, bool> multi_await_partner;
+    std::unordered_map<splice::core::TrackId, uint64_t> multi_partner_seek_ns;
+    std::unordered_map<splice::core::TrackId, double> multi_partner_seek_target;
     auto compose_video_stack = [&](double t, bool force_seek, bool exact_seek,
                                    bool use_async_base = false,
                                    bool finish_for_sample = false) -> bool {
@@ -1365,6 +1231,15 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                         active_layer_gpu = sg;
                         got_frame = true;
                     }
+                } else if (const auto* cf = frame_cache.get(Nv12LruCache::make_key(media->path, src_t, project.fps));
+                           cf && cf->gpu.is_valid()) {
+                    // Instant zero-copy VRAM cache hit (especially smooth for scrubbing/replaying cuts!)
+                    active_layer_gpu = &cf->gpu;
+                    got_frame = true;
+                    layer_last_pts[tid_key] = cf->pts_sec;
+                    if (li == 0 && !layer.is_dissolve_layer) {
+                        last_decoded_src_time = cf->pts_sec;
+                    }
                 } else if (use_async_base && li == 0 && !layer.is_dissolve_layer && !settings.decode_on_main_thread) {
                     // Reuse the background async_decoder for the base video layer so entering/leaving
                     // Text, Image, or FX overlays never re-opens a decoder or blocks the UI thread!
@@ -1431,6 +1306,79 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                         layer_last_pts[tid_key] = info.pts_seconds;
                         last_decoded_src_time = info.pts_seconds;
                     }
+                } else if (use_async_base && !settings.decode_on_main_thread &&
+                           ((layer.is_dissolve_layer && (li == 0 || li == 1)) ||
+                            (!layer.is_dissolve_layer && li == 1))) {
+                    // Dedicated background decode thread for the 2nd stacked video layer (or both
+                    // halves of a Cross Dissolve) so stacked clips never block the UI/playhead!
+                    auto& adec = (li == 0) ? async_decoder : async_partner_decoder;
+                    const double frame_tol = 1.0 / std::max(1.0, project.fps);
+                    const bool need_open = (!adec.is_open() || adec.path() != media->path);
+                    const bool clip_changed = (layer_last_clip_id[tid_key] != layer.clip->id);
+                    const bool target_moved = (std::abs(src_t - multi_partner_seek_target[tid_key]) >= frame_tol * 0.5);
+                    const uint64_t now_ns = SDL_GetTicksNS();
+                    const bool throttle_ok = (now_ns - multi_partner_seek_ns[tid_key]) >= 65'000'000ULL;
+
+                    if (need_open) {
+                        adec.open(media->path, true);
+                        adec.request_seek(src_t, true);
+                        if (li == 0) active_video_path = media->path;
+                        layer_last_clip_id[tid_key] = layer.clip->id;
+                        layer_last_path[tid_key] = media->path;
+                        multi_partner_seek_target[tid_key] = src_t;
+                        multi_partner_seek_ns[tid_key] = now_ns;
+                        multi_await_partner[tid_key] = true;
+                    } else if (clip_changed) {
+                        layer_last_clip_id[tid_key] = layer.clip->id;
+                        layer_last_path[tid_key] = media->path;
+                        adec.request_seek(src_t, true);
+                        multi_partner_seek_target[tid_key] = src_t;
+                        multi_partner_seek_ns[tid_key] = now_ns;
+                        multi_await_partner[tid_key] = true;
+                    } else if (force_seek && (exact_seek || (target_moved && throttle_ok))) {
+                        adec.request_seek(src_t, exact_seek);
+                        multi_partner_seek_target[tid_key] = src_t;
+                        multi_partner_seek_ns[tid_key] = now_ns;
+                        multi_await_partner[tid_key] = true;
+                    }
+
+                    splice::media::DecodedFrameInfo info{};
+                    const bool need_initial = !lgpu.is_valid();
+                    bool got_async = false;
+                    if (multi_await_partner[tid_key] || need_initial) {
+                        got_async = adec.try_pop_for_time(src_t, frame_tol, scratch_av, &info, true);
+                        if (got_async) multi_await_partner[tid_key] = false;
+                    } else if (tl_state.playing && !force_seek) {
+                        got_async = adec.try_pop_next(scratch_av, &info);
+                    }
+                    if (got_async) {
+                        if (scratch_av->format == AV_PIX_FMT_VAAPI) {
+                            av_frame_unref(sw_transfer_av);
+                            if (av_hwframe_transfer_data(sw_transfer_av, scratch_av, 0) == 0) {
+                                VkResult vr = VK_SUCCESS;
+                                decoded_new = lgpu.upload_cpu_frame_linear_mapped(vk, sw_transfer_av, info.pts_seconds, &vr, &err);
+                                if (decoded_new) {
+                                    frame_cache.put_from_sw_frame(
+                                        vk, Nv12LruCache::make_key(media->path, info.pts_seconds, project.fps),
+                                        sw_transfer_av, info.pts_seconds, compute_cache_budget_bytes());
+                                }
+                            }
+                            av_frame_unref(sw_transfer_av);
+                        } else {
+                            VkResult vr = VK_SUCCESS;
+                            decoded_new = lgpu.upload_cpu_frame_linear_mapped(vk, scratch_av, info.pts_seconds, &vr, &err);
+                            if (decoded_new && scratch_av->format == AV_PIX_FMT_NV12) {
+                                frame_cache.put_from_sw_frame(
+                                    vk, Nv12LruCache::make_key(media->path, info.pts_seconds, project.fps),
+                                    scratch_av, info.pts_seconds, compute_cache_budget_bytes());
+                            }
+                        }
+                        av_frame_unref(scratch_av);
+                        layer_last_pts[tid_key] = info.pts_seconds;
+                    }
+                    if (multi_await_partner[tid_key]) {
+                        multi_await_scrub_frame = true;
+                    }
                 } else {
                     // Per-track decoder & persistent GPU frame buffer (avoids collisions when two
                     // stacked tracks reference the exact same media file!).
@@ -1496,7 +1444,7 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                         }
                     }
                 }
-                if (!is_still) {
+                if (!is_still && !active_layer_gpu) {
                     got_frame = decoded_new || lgpu.is_valid();
                     if (got_frame && lgpu.is_valid()) {
                         active_layer_gpu = &lgpu;
@@ -1891,7 +1839,7 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                     if (const auto* m = project.find_media(c.media_id)) {
                         audio_segs.push_back({m->path, c.audio_stream_index,
                                               c.timeline_start, c.in_point, c.out_point,
-                                              track.volume * master_volume,
+                                              c.volume * track.volume * master_volume,
                                               c.fade_in, c.fade_out,
                                               c.speed, c.reversed});
                         track_had_clip = true;
@@ -2003,10 +1951,10 @@ int run_splice_app(const std::string& media_path, int max_frames) {
             splice::ui::handle_timeline_shortcuts(project, cmd_stack, tl_state, keybinds);
         }
 
-        // Advance playhead during Space playback (never while holding/scrubbing playhead)
+        // Advance playhead during playback (scales by J/K/L shuttle speed: 1x..16x)
         if (tl_state.playing && !tl_state.playhead_scrubbed) {
             const double proj_dur = project.duration();
-            tl_state.playhead += std::min(dt, 0.05);
+            tl_state.playhead += std::min(dt, 0.05) * static_cast<double>(std::max(0.01f, tl_state.playback_speed));
             if (proj_dur > 0.0 && tl_state.playhead >= proj_dur) {
                 tl_state.playhead = 0.0;
                 tl_state.playhead_scrubbed = true;
@@ -2037,13 +1985,14 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                 }
                 for (const auto& c : track.clips) {
                     if (c.enabled && c.contains_time(tl_state.playhead)) {
-                        const double eff_sp = c.reversed ? -static_cast<double>(c.speed) : static_cast<double>(c.speed);
+                        const double eff_sp = (c.reversed ? -static_cast<double>(c.speed) : static_cast<double>(c.speed)) *
+                                              static_cast<double>(std::max(0.01f, tl_state.playback_speed));
                         if (std::abs(eff_sp) > 1e-4 && eff_sp > 0.0) {
                             if (const auto* am = project.find_media(c.media_id)) {
                                 const double asrc_t = c.source_time_at(tl_state.playhead - c.timeline_start);
                                 const float fade_g = c.fade_multiplier(tl_state.playhead - c.timeline_start);
                                 feeds.push_back({track.id, c.id, am->path, c.audio_stream_index,
-                                                 asrc_t, track.volume * fade_g,
+                                                 asrc_t, c.volume * track.volume * fade_g,
                                                  static_cast<float>(eff_sp)});
                             }
                         }
@@ -2270,9 +2219,10 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                         // - Normal 1.0x playback: pop 1:1 with Wayland FIFO V-sync (try_pop_next).
                         // - Custom speed / slow-mo / fast-forward / reverse / freeze: drive decode
                         //   directly from active->source_time_at(local_t)!
-                        const double eff_speed = active->reversed
-                                                     ? -static_cast<double>(active->speed)
-                                                     : static_cast<double>(active->speed);
+                        const double eff_speed = (active->reversed
+                                                      ? -static_cast<double>(active->speed)
+                                                      : static_cast<double>(active->speed)) *
+                                                 static_cast<double>(std::max(0.01f, tl_state.playback_speed));
                         const bool is_normal_1x = (std::abs(eff_speed - 1.0) <= 1e-3);
                         splice::media::DecodedFrameInfo dinfo{};
                         bool got_async = false;
@@ -2576,12 +2526,16 @@ int run_splice_app(const std::string& media_path, int max_frames) {
             }
             drag_state.left_reserved = static_cast<int>(ImGui::GetCursorPosX()) + 12;
 
-            // Pixel-perfect centered Playhead Knot logo + "Splice" title (drawn on draw list)
+            // Pixel-perfect centered Playhead Knot logo + "Splice - <project>" title (drawn on draw list)
             const float ui_s = settings.ui_scale;
             const ImTextureID bar_logo = icons.get("splice_logo");
             const float logo_sz = 18.0f * ui_s;
             const float logo_gap = 6.0f * ui_s;
-            const ImVec2 txt_sz = ImGui::CalcTextSize("Splice");
+            const std::string title_text =
+                (!in_start_screen && !project.name.empty())
+                    ? ("Splice - " + project.name)
+                    : std::string("Splice");
+            const ImVec2 txt_sz = ImGui::CalcTextSize(title_text.c_str());
             const float group_w = txt_sz.x + (bar_logo != ImTextureID_Invalid ? (logo_sz + logo_gap) : 0.0f);
             float cx = bar_pos.x + (win_w - group_w) * 0.5f;
             ImDrawList* bdl = ImGui::GetWindowDrawList();
@@ -2591,7 +2545,7 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                 cx += logo_sz + logo_gap;
             }
             bdl->AddText(ImVec2(cx, bar_pos.y + (bar_h - txt_sz.y) * 0.5f),
-                         IM_COL32(219, 230, 242, 235), "Splice");
+                         IM_COL32(219, 230, 242, 235), title_text.c_str());
 
             // Window control buttons anchored flush to the right edge & vertically centered
             const ImVec2 ic_sz(14.0f * ui_s, 14.0f * ui_s);
@@ -2998,11 +2952,34 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                     IM_COL32(0, 0, 0, 255));
                 ImGui::Dummy(draw_size);
             }
+            if (std::abs(tl_state.playback_speed - 1.0f) > 0.01f) {
+                char spd_buf[24]{};
+                if (tl_state.playback_speed > 1.0f) {
+                    std::snprintf(spd_buf, sizeof(spd_buf), ">> %.0fx", tl_state.playback_speed);
+                } else {
+                    std::snprintf(spd_buf, sizeof(spd_buf), "< %.2gx", tl_state.playback_speed);
+                }
+                const bool is_fast = (tl_state.playback_speed > 1.0f);
+                const ImVec2 wp = ImGui::GetWindowPos();
+                const ImVec2 ws = ImGui::GetWindowSize();
+                const ImVec2 tsz = ImGui::CalcTextSize(spd_buf);
+                const ImVec2 bmin(wp.x + ws.x - tsz.x - 24.0f, wp.y + 32.0f);
+                const ImVec2 bmax(wp.x + ws.x - 10.0f, wp.y + 32.0f + tsz.y + 8.0f);
+                ImDrawList* pdl = ImGui::GetWindowDrawList();
+                pdl->AddRectFilled(bmin, bmax, IM_COL32(18, 22, 28, 210), 4.0f);
+                pdl->AddRect(bmin, bmax,
+                             is_fast ? IM_COL32(255, 196, 64, 230) : IM_COL32(110, 185, 255, 230),
+                             4.0f, 0, 1.2f);
+                pdl->AddText(ImVec2(bmin.x + 7.0f, bmin.y + 4.0f),
+                             is_fast ? IM_COL32(255, 212, 92, 255) : IM_COL32(165, 215, 255, 255),
+                             spd_buf);
+            }
         }
         ImGui::End();
 
         // Core panel 2: Timeline
         tl_state.show_overlap_indicator = settings.show_overlap_indicator;
+        tl_state.scroll_speed = settings.timeline_scroll_speed;
         splice::ui::draw_timeline_panel(project, cmd_stack, tl_state, &keybinds, &thumbs);
 
         // Optional panels (hidden by default; toggle via View menu)
@@ -3048,7 +3025,10 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                         const bool is_img = splice::core::is_still_image_path(m.path);
                         if (m.has_video) {
                             const double sample_t = is_img ? 0.0 : std::max(0.0, m.duration * 0.12);
-                            const ImTextureID ttex = thumbs.get_or_request(m.path, sample_t);
+                            ImTextureID ttex = thumbs.get_or_request(m.path, sample_t);
+                            if (ttex == ImTextureID_Invalid && !is_img) {
+                                ttex = thumbs.get_or_request(m.path, 0.0);
+                            }
                             if (ttex != ImTextureID_Invalid) {
                                 dl->AddImageRounded(ttex, p0, t1, ImVec2(0, 0), ImVec2(1, 1),
                                                     IM_COL32(255, 255, 255, 255), 6.0f,
@@ -3168,11 +3148,6 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                         col = (col + 1) % cols;
                     }
                 }
-                ImGui::Separator();
-                ImGui::SliderFloat("Master Vol", &master_volume, 0.0f, 1.5f, "%.2f");
-                if (!status_toast.empty()) {
-                    ImGui::TextDisabled("%s", status_toast.c_str());
-                }
             }
             ImGui::End();
         }
@@ -3225,6 +3200,9 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                 splice::ui::hover_tooltip("Enable or disable hover tooltips across buttons, sliders, and panels");
                 changed |= ImGui::Checkbox("Show clip overlap indicator", &settings.show_overlap_indicator);
                 splice::ui::hover_tooltip("Highlight overlapping parts of clips (and their linked clips) in red on the timeline");
+                changed |= splice::ui::precision_slider_float(
+                    "Timeline Scroll Speed", &settings.timeline_scroll_speed, 10.0f, 300.0f, "%.0f px").changed;
+                splice::ui::hover_tooltip("Horizontal scroll speed in pixels per mouse-wheel notch (Shift-drag for precision, double-click for custom value)");
                 ImGui::SeparatorText("Playback");
                 if (ImGui::Checkbox("Decode on main thread", &settings.decode_on_main_thread)) {
                     async_decoder.close();
@@ -3526,6 +3504,48 @@ int run_splice_app(const std::string& media_path, int max_frames) {
             ImGui::End();
         }
 
+        // Poll background media importer & show non-blocking progress bar overlay
+        if (media_import_job.active && media_import_job.done.load(std::memory_order_acquire)) {
+            media_import_job.join_if_needed();
+            media_import_job.active = false;
+            if (media_import_job.ok.load()) {
+                finalize_media_import(std::move(media_import_job.item),
+                                      media_import_job.audio_streams,
+                                      media_import_job.place_on_timeline);
+            } else {
+                std::lock_guard<std::mutex> lk(media_import_job.mtx);
+                status_toast = media_import_job.error_text;
+            }
+            start_next_media_import();
+        }
+
+        if (media_import_job.active) {
+            const ImVec2 center = ImGui::GetMainViewport()->GetCenter();
+            const float y_off = proj_load_job.active ? 96.0f : 0.0f;
+            ImGui::SetNextWindowPos(ImVec2(center.x, center.y + y_off), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+            ImGui::SetNextWindowSize(ImVec2(420.0f, 0.0f), ImGuiCond_Always);
+            if (ImGui::Begin("##media_import_overlay", nullptr,
+                             ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+                             ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings)) {
+                if (media_import_job.queue.empty()) {
+                    ImGui::Text("Importing Media");
+                } else {
+                    ImGui::Text("Importing Media (%zu more queued)", media_import_job.queue.size());
+                }
+                std::string st_copy;
+                {
+                    std::lock_guard<std::mutex> lk(media_import_job.mtx);
+                    st_copy = media_import_job.status_text;
+                }
+                ImGui::TextDisabled("%s", st_copy.c_str());
+                const float p = std::clamp(media_import_job.progress.load(), 0.0f, 1.0f);
+                char pct_buf[32]{};
+                std::snprintf(pct_buf, sizeof(pct_buf), "%.0f%%", p * 100.0f);
+                ImGui::ProgressBar(p, ImVec2(-1.0f, 20.0f), pct_buf);
+            }
+            ImGui::End();
+        }
+
         const bool rendered = vk.render_frame(
             0.055f, 0.067f, 0.086f, 1.0f,
             [&](VkCommandBuffer cmd) {
@@ -3599,9 +3619,11 @@ int run_splice_app(const std::string& media_path, int max_frames) {
     }
 
     vk.wait_idle();
+    media_import_job.join_if_needed();
     proj_load_job.join_if_needed();
     export_job.cancel_and_join();
     async_decoder.close();
+    async_partner_decoder.close();
     layer_decoders.clear();
     layer_gpu_cache.clear();
     gen_gpu_cache.clear();
@@ -3642,7 +3664,7 @@ int main(int argc, char** argv) {
             const auto codec = (i + 1 < argc && std::string(argv[i + 1]) == "hevc")
                                    ? splice::media::ExportVideoCodec::HEVC
                                    : splice::media::ExportVideoCodec::H264;
-            return run_stage12_verify(in_path, hw_out, sw_out, frames, codec);
+            return splice::app::run_stage12_verify(in_path, hw_out, sw_out, frames, codec);
         } else if (arg == "--frames" && i + 1 < argc) {
             max_frames = std::atoi(argv[++i]);
         } else if (arg == "--probe") {

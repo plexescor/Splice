@@ -448,7 +448,9 @@ bool ComputePipeline::run_transform_color(const GpuFrame& src, const RenderTarge
     }
 
     VkDevice dev = vk_->device();
-    const bool is_nv12 = (src.format() == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM);
+    const bool is_split_nv12 = src.is_split_nv12();
+    const bool is_mp_nv12 = (src.format() == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM);
+    const bool is_nv12 = is_split_nv12 || is_mp_nv12;
 
     auto make_view = [&](VkImage img, VkFormat fmt, VkImageAspectFlags aspect) -> VkImageView {
         VkImageViewCreateInfo ivci{};
@@ -462,12 +464,16 @@ bool ComputePipeline::run_transform_color(const GpuFrame& src, const RenderTarge
         return v;
     };
 
-    VkImageView view0 = is_nv12
-                            ? make_view(src.image(), VK_FORMAT_R8_UNORM, VK_IMAGE_ASPECT_PLANE_0_BIT)
-                            : make_view(src.image(), src.format(), VK_IMAGE_ASPECT_COLOR_BIT);
-    VkImageView view1 = is_nv12
-                            ? make_view(src.image(), VK_FORMAT_R8G8_UNORM, VK_IMAGE_ASPECT_PLANE_1_BIT)
-                            : view0;
+    VkImageView view0 = is_split_nv12
+                            ? make_view(src.image(), VK_FORMAT_R8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT)
+                            : (is_mp_nv12
+                                   ? make_view(src.image(), VK_FORMAT_R8_UNORM, VK_IMAGE_ASPECT_PLANE_0_BIT)
+                                   : make_view(src.image(), src.format(), VK_IMAGE_ASPECT_COLOR_BIT));
+    VkImageView view1 = is_split_nv12
+                            ? make_view(src.uv_image(), VK_FORMAT_R8G8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT)
+                            : (is_mp_nv12
+                                   ? make_view(src.image(), VK_FORMAT_R8G8_UNORM, VK_IMAGE_ASPECT_PLANE_1_BIT)
+                                   : view0);
 
     if (view0 == VK_NULL_HANDLE || view1 == VK_NULL_HANDLE) {
         if (view0 != VK_NULL_HANDLE) vkDestroyImageView(dev, view0, nullptr);
@@ -508,6 +514,12 @@ bool ComputePipeline::run_transform_color(const GpuFrame& src, const RenderTarge
                          VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                          0, VK_ACCESS_SHADER_READ_BIT,
                          VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        if (is_split_nv12) {
+            transition_image(cmd, src.uv_image(),
+                             VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                             0, VK_ACCESS_SHADER_READ_BIT,
+                             VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        }
         transition_image(cmd, dst.image(),
                          VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
                          0, VK_ACCESS_SHADER_WRITE_BIT,
@@ -697,13 +709,19 @@ bool ComputePipeline::run_layer_stack(const std::vector<LayerPass>& layers,
             passes.push_back(pp);
         } else {
             if (!l.src->is_valid()) continue;
-            const bool is_nv12 = (l.src->format() == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM);
-            VkImageView v0 = is_nv12
-                                 ? make_view(l.src->image(), VK_FORMAT_R8_UNORM, VK_IMAGE_ASPECT_PLANE_0_BIT)
-                                 : make_view(l.src->image(), l.src->format(), VK_IMAGE_ASPECT_COLOR_BIT);
-            VkImageView v1 = is_nv12
-                                 ? make_view(l.src->image(), VK_FORMAT_R8G8_UNORM, VK_IMAGE_ASPECT_PLANE_1_BIT)
-                                 : v0;
+            const bool is_split_nv12 = l.src->is_split_nv12();
+            const bool is_mp_nv12 = (l.src->format() == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM);
+            const bool is_nv12 = is_split_nv12 || is_mp_nv12;
+            VkImageView v0 = is_split_nv12
+                                 ? make_view(l.src->image(), VK_FORMAT_R8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT)
+                                 : (is_mp_nv12
+                                        ? make_view(l.src->image(), VK_FORMAT_R8_UNORM, VK_IMAGE_ASPECT_PLANE_0_BIT)
+                                        : make_view(l.src->image(), l.src->format(), VK_IMAGE_ASPECT_COLOR_BIT));
+            VkImageView v1 = is_split_nv12
+                                 ? make_view(l.src->uv_image(), VK_FORMAT_R8G8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT)
+                                 : (is_mp_nv12
+                                        ? make_view(l.src->image(), VK_FORMAT_R8G8_UNORM, VK_IMAGE_ASPECT_PLANE_1_BIT)
+                                        : v0);
             if (v0 == VK_NULL_HANDLE || v1 == VK_NULL_HANDLE) {
                 if (v0 != VK_NULL_HANDLE) vkDestroyImageView(dev, v0, nullptr);
                 if (is_nv12 && v1 != VK_NULL_HANDLE) vkDestroyImageView(dev, v1, nullptr);
@@ -868,6 +886,12 @@ bool ComputePipeline::run_layer_stack(const std::vector<LayerPass>& layers,
                                  VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                  0, VK_ACCESS_SHADER_READ_BIT,
                                  VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                if (pp.src->is_split_nv12()) {
+                    transition_image(cmd, pp.src->uv_image(),
+                                     VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                     0, VK_ACCESS_SHADER_READ_BIT,
+                                     VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                }
                 transition_image(cmd, transformed.image(),
                                  VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
                                  0, VK_ACCESS_SHADER_WRITE_BIT,
@@ -1131,7 +1155,9 @@ bool ComputePipeline::run_preview_pass(const GpuFrame& src, const RenderTarget& 
     }
 
     VkDevice dev = vk_->device();
-    const bool is_nv12 = (src.format() == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM);
+    const bool is_split_nv12 = src.is_split_nv12();
+    const bool is_mp_nv12 = (src.format() == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM);
+    const bool is_nv12 = is_split_nv12 || is_mp_nv12;
 
     auto make_view = [&](VkImage img, VkFormat fmt, VkImageAspectFlags aspect) -> VkImageView {
         VkImageViewCreateInfo ivci{};
@@ -1145,12 +1171,16 @@ bool ComputePipeline::run_preview_pass(const GpuFrame& src, const RenderTarget& 
         return v;
     };
 
-    VkImageView view0 = is_nv12
-                            ? make_view(src.image(), VK_FORMAT_R8_UNORM, VK_IMAGE_ASPECT_PLANE_0_BIT)
-                            : make_view(src.image(), src.format(), VK_IMAGE_ASPECT_COLOR_BIT);
-    VkImageView view1 = is_nv12
-                            ? make_view(src.image(), VK_FORMAT_R8G8_UNORM, VK_IMAGE_ASPECT_PLANE_1_BIT)
-                            : view0;
+    VkImageView view0 = is_split_nv12
+                            ? make_view(src.image(), VK_FORMAT_R8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT)
+                            : (is_mp_nv12
+                                   ? make_view(src.image(), VK_FORMAT_R8_UNORM, VK_IMAGE_ASPECT_PLANE_0_BIT)
+                                   : make_view(src.image(), src.format(), VK_IMAGE_ASPECT_COLOR_BIT));
+    VkImageView view1 = is_split_nv12
+                            ? make_view(src.uv_image(), VK_FORMAT_R8G8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT)
+                            : (is_mp_nv12
+                                   ? make_view(src.image(), VK_FORMAT_R8G8_UNORM, VK_IMAGE_ASPECT_PLANE_1_BIT)
+                                   : view0);
     if (view0 == VK_NULL_HANDLE || view1 == VK_NULL_HANDLE) {
         if (view0 != VK_NULL_HANDLE) vkDestroyImageView(dev, view0, nullptr);
         if (is_nv12 && view1 != VK_NULL_HANDLE) vkDestroyImageView(dev, view1, nullptr);
@@ -1201,6 +1231,12 @@ bool ComputePipeline::run_preview_pass(const GpuFrame& src, const RenderTarget& 
                          VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                          0, VK_ACCESS_SHADER_READ_BIT,
                          VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        if (is_split_nv12) {
+            transition_image(cmd, src.uv_image(),
+                             VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                             0, VK_ACCESS_SHADER_READ_BIT,
+                             VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        }
         transition_image(cmd, transformed.image(),
                          VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
                          0, VK_ACCESS_SHADER_WRITE_BIT,
@@ -1281,7 +1317,9 @@ bool ComputePipeline::record_preview_pass(VkCommandBuffer cmd, uint32_t frame_sl
         }
     }
 
-    const bool is_nv12 = (src.format() == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM);
+    const bool is_split_nv12 = src.is_split_nv12();
+    const bool is_mp_nv12 = (src.format() == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM);
+    const bool is_nv12 = is_split_nv12 || is_mp_nv12;
     auto make_view = [&](VkImage img, VkFormat fmt, VkImageAspectFlags aspect) -> VkImageView {
         VkImageViewCreateInfo ivci{};
         ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
@@ -1294,12 +1332,16 @@ bool ComputePipeline::record_preview_pass(VkCommandBuffer cmd, uint32_t frame_sl
         return v;
     };
 
-    VkImageView view0 = is_nv12
-                            ? make_view(src.image(), VK_FORMAT_R8_UNORM, VK_IMAGE_ASPECT_PLANE_0_BIT)
-                            : make_view(src.image(), src.format(), VK_IMAGE_ASPECT_COLOR_BIT);
-    VkImageView view1 = is_nv12
-                            ? make_view(src.image(), VK_FORMAT_R8G8_UNORM, VK_IMAGE_ASPECT_PLANE_1_BIT)
-                            : view0;
+    VkImageView view0 = is_split_nv12
+                            ? make_view(src.image(), VK_FORMAT_R8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT)
+                            : (is_mp_nv12
+                                   ? make_view(src.image(), VK_FORMAT_R8_UNORM, VK_IMAGE_ASPECT_PLANE_0_BIT)
+                                   : make_view(src.image(), src.format(), VK_IMAGE_ASPECT_COLOR_BIT));
+    VkImageView view1 = is_split_nv12
+                            ? make_view(src.uv_image(), VK_FORMAT_R8G8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT)
+                            : (is_mp_nv12
+                                   ? make_view(src.image(), VK_FORMAT_R8G8_UNORM, VK_IMAGE_ASPECT_PLANE_1_BIT)
+                                   : view0);
     if (view0 == VK_NULL_HANDLE || view1 == VK_NULL_HANDLE) {
         if (view0 != VK_NULL_HANDLE) vkDestroyImageView(dev, view0, nullptr);
         if (is_nv12 && view1 != VK_NULL_HANDLE) vkDestroyImageView(dev, view1, nullptr);
@@ -1341,6 +1383,12 @@ bool ComputePipeline::record_preview_pass(VkCommandBuffer cmd, uint32_t frame_sl
                      VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                      0, VK_ACCESS_SHADER_READ_BIT,
                      VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    if (is_split_nv12) {
+        transition_image(cmd, src.uv_image(),
+                         VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                         0, VK_ACCESS_SHADER_READ_BIT,
+                         VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    }
     transition_image(cmd, transformed.image(),
                      VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
                      0, VK_ACCESS_SHADER_WRITE_BIT,

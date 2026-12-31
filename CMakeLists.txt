@@ -158,6 +158,7 @@ target_compile_options(splice_core PRIVATE
 # ---------------------------------------------------------------------------
 add_executable(splice
     src/main.cpp
+    src/app/cli_verify.cpp
     src/media/hwaccel.cpp
     src/media/decoder.cpp
     src/media/async_decoder.cpp
@@ -174,6 +175,7 @@ add_executable(splice
     src/ui/imgui_layer.cpp
     src/ui/svg_icons.cpp
     src/ui/precision_widgets.cpp
+    src/ui/timeline_actions.cpp
     src/ui/timeline_panel.cpp
     src/ui/properties_panel.cpp
     src/ui/effects_panel.cpp
