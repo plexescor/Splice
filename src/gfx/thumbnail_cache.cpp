@@ -1,8 +1,13 @@
 #include "gfx/thumbnail_cache.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -11,6 +16,67 @@ extern "C" {
 }
 
 namespace splice::gfx {
+
+namespace {
+
+struct ThumbCacheHeader {
+    uint32_t magic = 0x54484B31u; // "THK1"
+    uint32_t width = 0;
+    uint32_t height = 0;
+    int64_t bucket = 0;
+    uint64_t file_size = 0;
+    int64_t mtime_ns = 0;
+};
+
+std::filesystem::path thumbnail_cache_dir() {
+    if (const char* xdg = std::getenv("XDG_CACHE_HOME"); xdg && *xdg) {
+        return std::filesystem::path(xdg) / "splice" / "thumbnails";
+    }
+    if (const char* home = std::getenv("HOME"); home && *home) {
+        return std::filesystem::path(home) / ".cache" / "splice" / "thumbnails";
+    }
+    return std::filesystem::path("/tmp/splice_cache/thumbnails");
+}
+
+std::string media_path_hash_hex(const std::string& path) {
+    uint64_t h = 1469598103934665603ULL;
+    for (unsigned char c : path) {
+        h ^= c;
+        h *= 1099511628211ULL;
+    }
+    char buf[24]{};
+    std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(h));
+    return std::string(buf);
+}
+
+bool stat_media_file(const std::string& path, uint64_t& out_size, int64_t& out_mtime_ns) {
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec)) return false;
+    out_size = std::filesystem::file_size(path, ec);
+    if (ec) return false;
+    const auto mt = std::filesystem::last_write_time(path, ec);
+    if (ec) return false;
+    out_mtime_ns = static_cast<int64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(mt.time_since_epoch()).count());
+    return true;
+}
+
+} // namespace
+
+void ThumbnailCache::remove_cached_for_media(const std::string& media_path) {
+    if (media_path.empty()) return;
+    std::error_code ec;
+    const std::filesystem::path dir = thumbnail_cache_dir();
+    if (!std::filesystem::exists(dir, ec)) return;
+    const std::string prefix = media_path_hash_hex(media_path) + "_";
+    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+        if (!entry.is_regular_file(ec)) continue;
+        const std::string name = entry.path().filename().string();
+        if (name.rfind(prefix, 0) == 0 && entry.path().extension() == ".thk") {
+            std::filesystem::remove(entry.path(), ec);
+        }
+    }
+}
 
 ThumbnailCache::~ThumbnailCache() {
     shutdown();
@@ -77,7 +143,68 @@ void ThumbnailCache::worker_loop() {
 
         DecodeResult res{};
         res.key = std::move(req.key);
-        res.ok = decode_thumbnail_rgba(req.path, req.target_sec, res.rgba);
+
+        // Check persistent on-disk .thk cache first (validating source size & mtime)
+        uint64_t src_size = 0;
+        int64_t src_mtime_ns = 0;
+        const bool have_stat = stat_media_file(req.path, src_size, src_mtime_ns);
+        std::filesystem::path cache_file;
+        const size_t expected_bytes = static_cast<size_t>(kThumbW) * kThumbH * 4u;
+
+        if (have_stat) {
+            std::error_code ec;
+            const std::filesystem::path dir = thumbnail_cache_dir();
+            std::filesystem::create_directories(dir, ec);
+            cache_file = dir / (media_path_hash_hex(req.path) + "_" + std::to_string(req.bucket) + ".thk");
+
+            std::ifstream in(cache_file, std::ios::binary);
+            if (in.is_open()) {
+                ThumbCacheHeader hdr{};
+                if (in.read(reinterpret_cast<char*>(&hdr), sizeof(hdr)) &&
+                    hdr.magic == 0x54484B31u &&
+                    hdr.width == kThumbW &&
+                    hdr.height == kThumbH &&
+                    hdr.bucket == req.bucket &&
+                    hdr.file_size == src_size &&
+                    hdr.mtime_ns == src_mtime_ns) {
+                    res.rgba.resize(expected_bytes);
+                    if (in.read(reinterpret_cast<char*>(res.rgba.data()),
+                                static_cast<std::streamsize>(expected_bytes))) {
+                        res.ok = true;
+                    } else {
+                        res.rgba.clear();
+                    }
+                }
+            }
+        }
+
+        if (!res.ok) {
+            res.ok = decode_thumbnail_rgba(req.path, req.target_sec, res.rgba);
+            if (res.ok && !cache_file.empty() && res.rgba.size() == expected_bytes) {
+                std::error_code ec;
+                std::filesystem::path tmp_file = cache_file;
+                tmp_file += ".tmp";
+                std::ofstream out(tmp_file, std::ios::binary | std::ios::trunc);
+                if (out.is_open()) {
+                    ThumbCacheHeader hdr{};
+                    hdr.magic = 0x54484B31u;
+                    hdr.width = kThumbW;
+                    hdr.height = kThumbH;
+                    hdr.bucket = req.bucket;
+                    hdr.file_size = src_size;
+                    hdr.mtime_ns = src_mtime_ns;
+                    out.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+                    out.write(reinterpret_cast<const char*>(res.rgba.data()),
+                              static_cast<std::streamsize>(expected_bytes));
+                    out.close();
+                    if (out.good()) {
+                        std::filesystem::rename(tmp_file, cache_file, ec);
+                    } else {
+                        std::filesystem::remove(tmp_file, ec);
+                    }
+                }
+            }
+        }
 
         {
             std::lock_guard<std::mutex> lk(mtx_);
@@ -279,6 +406,7 @@ ImTextureID ThumbnailCache::get_or_request(const std::string& media_path, double
             pending_q_.push_back(DecodeRequest{
                 key,
                 media_path,
+                bucket,
                 static_cast<double>(bucket) * interval_sec_,
             });
             cv_.notify_one();

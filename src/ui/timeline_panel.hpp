@@ -88,6 +88,7 @@ void draw_timeline_panel(core::Project& project,
 // Editing action helpers (called by toolbar buttons AND keyboard shortcuts).
 bool action_split(core::Project& project, core::CommandStack& commands, TimelineViewState& state);
 bool action_delete(core::Project& project, core::CommandStack& commands, TimelineViewState& state, bool ripple);
+bool action_close_all_gaps(core::Project& project, core::CommandStack& commands, TimelineViewState& state);
 bool action_ripple_trim_left(core::Project& project, core::CommandStack& commands, TimelineViewState& state);
 bool action_ripple_trim_right(core::Project& project, core::CommandStack& commands, TimelineViewState& state);
 bool action_toggle_link(core::Project& project, core::CommandStack& commands, TimelineViewState& state);

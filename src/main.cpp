@@ -2817,8 +2817,18 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                 if (!to_open.empty()) {
                     do_load_project(to_open);
                 } else if (!to_remove.empty()) {
+                    // Delete waveform (.wfk) and thumbnail (.thk) disk caches for all media in this
+                    // project while keeping the .splice project file itself untouched.
+                    splice::core::Project tmp_proj{};
+                    if (splice::core::load_project(to_remove, tmp_proj)) {
+                        for (const auto& m : tmp_proj.media_bin) {
+                            splice::gfx::ThumbnailCache::remove_cached_for_media(m.path);
+                            splice::media::AudioPlayer::remove_cached_waveforms_for_media(m.path);
+                        }
+                    }
                     splice::core::remove_recent_project(to_remove);
                     recent_projects = splice::core::load_recent_projects();
+                    status_toast = "Removed from recent & cleared waveform/thumbnail cache";
                 }
             }
             ImGui::EndChild();

@@ -62,6 +62,9 @@ public:
                                                      size_t num_bins = 256,
                                                      int stream_index = -1);
 
+    // Deletes all persistent on-disk waveform cache files (.wfk) for `media_path`.
+    static void remove_cached_waveforms_for_media(const std::string& media_path);
+
 private:
     void mix_loop();
 

@@ -43,6 +43,9 @@ public:
 
     [[nodiscard]] double interval_seconds() const noexcept { return interval_sec_; }
 
+    // Deletes all persistent on-disk thumbnail cache files (.thk) for `media_path`.
+    static void remove_cached_for_media(const std::string& media_path);
+
 private:
     struct ThumbEntry {
         VkImage image = VK_NULL_HANDLE;
@@ -55,6 +58,7 @@ private:
     struct DecodeRequest {
         std::string key;
         std::string path;
+        int64_t bucket = 0;
         double target_sec = 0.0;
     };
 

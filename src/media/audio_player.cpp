@@ -466,18 +466,13 @@ std::vector<float> AudioPlayer::extract_waveform_peaks(const std::string& path,
             std::filesystem::create_directories(cache_dir, ec);
 
             uint64_t h = 1469598103934665603ULL;
-            auto mix = [&](const void* data, size_t n) {
-                const auto* b = static_cast<const uint8_t*>(data);
-                for (size_t i = 0; i < n; ++i) {
-                    h ^= b[i];
-                    h *= 1099511628211ULL;
-                }
-            };
-            mix(path.data(), path.size());
-            mix(&stream_index, sizeof(stream_index));
-            mix(&num_bins, sizeof(num_bins));
-            char fname[32]{};
-            std::snprintf(fname, sizeof(fname), "%016llx.wfk", static_cast<unsigned long long>(h));
+            for (unsigned char c : path) {
+                h ^= c;
+                h *= 1099511628211ULL;
+            }
+            char fname[80]{};
+            std::snprintf(fname, sizeof(fname), "%016llx_%d_%zu.wfk",
+                          static_cast<unsigned long long>(h), stream_index, num_bins);
             cache_file = cache_dir / fname;
 
             std::ifstream in(cache_file, std::ios::binary);
@@ -657,6 +652,35 @@ std::vector<float> AudioPlayer::extract_waveform_peaks(const std::string& path,
     avcodec_free_context(&ctx);
     avformat_close_input(&fmt_ctx);
     return peaks;
+}
+
+void AudioPlayer::remove_cached_waveforms_for_media(const std::string& media_path) {
+    if (media_path.empty()) return;
+    std::error_code ec;
+    std::filesystem::path cache_dir;
+    if (const char* xdg = std::getenv("XDG_CACHE_HOME"); xdg && *xdg) {
+        cache_dir = std::filesystem::path(xdg) / "splice" / "waveforms";
+    } else if (const char* home = std::getenv("HOME"); home && *home) {
+        cache_dir = std::filesystem::path(home) / ".cache" / "splice" / "waveforms";
+    } else {
+        cache_dir = std::filesystem::path("/tmp/splice_cache/waveforms");
+    }
+    if (!std::filesystem::exists(cache_dir, ec)) return;
+
+    uint64_t h = 1469598103934665603ULL;
+    for (unsigned char c : media_path) {
+        h ^= c;
+        h *= 1099511628211ULL;
+    }
+    char prefix[24]{};
+    std::snprintf(prefix, sizeof(prefix), "%016llx_", static_cast<unsigned long long>(h));
+    for (const auto& entry : std::filesystem::directory_iterator(cache_dir, ec)) {
+        if (!entry.is_regular_file(ec)) continue;
+        const std::string name = entry.path().filename().string();
+        if (name.rfind(prefix, 0) == 0 && entry.path().extension() == ".wfk") {
+            std::filesystem::remove(entry.path(), ec);
+        }
+    }
 }
 
 } // namespace splice::media

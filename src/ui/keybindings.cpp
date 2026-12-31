@@ -58,6 +58,7 @@ void KeybindingManager::reset_defaults() {
         {"edit.ripple_trim_right", "Ripple delete right (until next split)", "Editing", {ImGuiKey_E}},
         {"edit.delete", "Delete (selected, else all under playhead)", "Editing", {ImGuiKey_Backspace}},
         {"edit.ripple_delete", "Ripple delete (selected, else under playhead)", "Editing", {ImGuiKey_Delete}},
+        {"edit.close_all_gaps", "Close all gaps across timeline", "Editing", {ImGuiKey_F3}},
         {"edit.toggle_insert_mode", "Toggle Insert / Overwrite mode", "Editing", {ImGuiKey_I}},
         {"edit.toggle_ripple_scope", "Toggle Ripple scope (All / Track)", "Editing", {ImGuiKey_R}},
         {"edit.toggle_link", "Attach / Detach A/V link", "Editing", {ImGuiKey_L, false, false, true}},

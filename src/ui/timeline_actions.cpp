@@ -364,6 +364,84 @@ bool action_delete(core::Project& project, core::CommandStack& commands,
     return ok;
 }
 
+bool action_close_all_gaps(core::Project& project, core::CommandStack& commands,
+                           TimelineViewState& state) {
+    // Collect all occupied [start, end] intervals across unlocked tracks and merge them
+    // so closing gaps keeps A/V sync and stacked overlay/FX clips perfectly aligned.
+    std::vector<std::pair<double, double>> spans;
+    for (const auto& tr : project.tracks) {
+        if (tr.locked) continue;
+        for (const auto& c : tr.clips) {
+            const double s = c.timeline_start;
+            const double e = c.timeline_end();
+            if (e - s > 1e-6) {
+                spans.emplace_back(s, e);
+            }
+        }
+    }
+    if (spans.empty()) return false;
+
+    std::sort(spans.begin(), spans.end());
+    std::vector<std::pair<double, double>> merged;
+    merged.push_back(spans.front());
+    for (size_t i = 1; i < spans.size(); ++i) {
+        if (spans[i].first <= merged.back().second + 1e-5) {
+            merged.back().second = std::max(merged.back().second, spans[i].second);
+        } else {
+            merged.push_back(spans[i]);
+        }
+    }
+
+    // Build cumulative left-shift table for each gap (including leading gap before t = 0).
+    struct ShiftPoint {
+        double orig_start = 0.0;
+        double shift = 0.0;
+    };
+    std::vector<ShiftPoint> shifts;
+    double cum_gap = 0.0;
+    double cursor = 0.0;
+    for (const auto& [s, e] : merged) {
+        if (s > cursor + 1e-5) {
+            cum_gap += (s - cursor);
+            shifts.push_back({s, cum_gap});
+        }
+        cursor = e;
+    }
+    if (shifts.empty()) return false;
+
+    auto before = project.tracks;
+    const auto before_pos = snapshot_clip_starts(project);
+    bool changed = false;
+
+    for (auto& tr : project.tracks) {
+        if (tr.locked) continue;
+        for (auto& c : tr.clips) {
+            double shift_amt = 0.0;
+            for (const auto& sp : shifts) {
+                if (c.timeline_start >= sp.orig_start - 1e-5) {
+                    shift_amt = sp.shift;
+                } else {
+                    break;
+                }
+            }
+            if (shift_amt > 1e-5) {
+                c.timeline_start = std::max(0.0, c.timeline_start - shift_amt);
+                changed = true;
+            }
+        }
+        tr.sort_clips();
+    }
+
+    if (!changed) return false;
+    const bool ok = commands.execute(
+        std::make_unique<core::ProjectSnapshotCommand>("Close All Gaps", before, project.tracks),
+        project);
+    if (ok) {
+        record_clip_slide_animation(project, before_pos, state);
+    }
+    return ok;
+}
+
 bool action_ripple_trim_left(core::Project& project, core::CommandStack& commands,
                              TimelineViewState& state) {
     // Remember the start of the trimmed clip so the playhead snaps to the cut point
@@ -822,6 +900,8 @@ void handle_timeline_shortcuts(core::Project& project,
         action_delete(project, commands, state, false);
     } else if (keybinds.is_action_pressed("edit.ripple_delete")) {
         action_delete(project, commands, state, true);
+    } else if (keybinds.is_action_pressed("edit.close_all_gaps")) {
+        action_close_all_gaps(project, commands, state);
     } else if (keybinds.is_action_pressed("edit.toggle_insert_mode")) {
         state.insert_mode = (state.insert_mode == core::EditInsertMode::Insert)
                                 ? core::EditInsertMode::Overwrite
