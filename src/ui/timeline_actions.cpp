@@ -656,6 +656,29 @@ bool action_unpack_compound_clips(core::Project& project, core::CommandStack& co
     project.renumber_default_tracks();
     project.sync_active_to_sequence();
 
+    // Remove unpacked compound timeline(s) from the Media Bin if no remaining clip references them
+    // (undoing with Ctrl+Z restores both the timeline clip and the Media Bin sequence entry).
+    auto is_seq_still_referenced = [&](core::TimelineId sid) -> bool {
+        for (const auto& sq : project.sequences) {
+            const auto& trs = (sq.id == project.active_timeline_id) ? project.tracks : sq.tracks;
+            for (const auto& tr : trs) {
+                for (const auto& c : tr.clips) {
+                    if (c.is_compound() && *c.compound_timeline_id == sid) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    };
+    for (const auto& ref : to_unpack) {
+        if (ref.seq_id != project.main_timeline_id && !is_seq_still_referenced(ref.seq_id)) {
+            std::erase_if(project.sequences, [&](const core::TimelineSequence& sq) {
+                return sq.id == ref.seq_id;
+            });
+        }
+    }
+
     state.clear_selection();
     state.selected_clips = new_selected;
     if (!new_selected.empty()) {

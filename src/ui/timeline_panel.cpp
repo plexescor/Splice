@@ -16,6 +16,176 @@ namespace splice::ui {
 
 using namespace detail;
 
+namespace {
+
+// Renders a clean, live read-only view of a non-active visible timeline tab
+// (when two or more timeline tabs are docked side-by-side or floated simultaneously).
+// Clicking anywhere inside it focuses that ImGui tab and promotes it to active.
+void draw_inactive_sequence_view(const core::Project& project,
+                                 core::TimelineSequence& seq,
+                                 gfx::ThumbnailCache* thumbs,
+                                 bool& out_clicked_ruler,
+                                 double& out_ruler_time) {
+    out_clicked_ruler = false;
+    out_ruler_time = seq.saved_playhead;
+    const float pps = std::max(0.05f, seq.saved_zoom_pps);
+    const float scroll_x = std::max(0.0f, seq.saved_scroll_x);
+    const float video_scroll_y = std::max(0.0f, seq.saved_video_scroll_y);
+    const float audio_scroll_y = std::max(0.0f, seq.saved_audio_scroll_y);
+    const float pane_frac = std::clamp(seq.saved_video_pane_frac, 0.1f, 0.9f);
+
+    ImGui::TextDisabled("%s  •  %s  (click to activate)", seq.name.c_str(),
+                        format_timecode(seq.saved_playhead).c_str());
+    ImGui::Separator();
+
+    const ImVec2 area_min = ImGui::GetCursorScreenPos();
+    const ImVec2 avail = ImGui::GetContentRegionAvail();
+    if (avail.x < 80.0f || avail.y < 50.0f) return;
+
+    const float timeline_x0 = area_min.x + kHeaderWidth;
+    const float timeline_w = std::max(10.0f, avail.x - kHeaderWidth);
+    const float body_y0 = area_min.y + kRulerHeight;
+    const float body_h = std::max(40.0f, avail.y - kRulerHeight);
+    constexpr float kDividerH = 6.0f;
+
+    std::vector<size_t> video_indices, audio_indices;
+    for (size_t ti = 0; ti < seq.tracks.size(); ++ti) {
+        if (seq.tracks[ti].type == core::TrackType::Video) video_indices.push_back(ti);
+        else audio_indices.push_back(ti);
+    }
+
+    const float min_pane_h = 44.0f;
+    const float max_video_h = std::max(min_pane_h, body_h - kDividerH - min_pane_h);
+    const float video_h = std::clamp(body_h * pane_frac, min_pane_h, max_video_h);
+    const float div_y0 = body_y0 + video_h;
+    const float audio_y0 = div_y0 + kDividerH;
+    const float audio_y1 = body_y0 + body_h;
+    const float video_content_h = static_cast<float>(video_indices.size()) * (kTrackHeight + kTrackGap);
+
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImVec2 canvas_max(area_min.x + avail.x, body_y0 + body_h);
+    dl->AddRectFilled(area_min, canvas_max, IM_COL32(14, 17, 22, 255));
+    dl->AddRectFilled(area_min, ImVec2(timeline_x0, area_min.y + kRulerHeight), IM_COL32(22, 27, 35, 255));
+    dl->AddText(ImVec2(area_min.x + 10.0f, area_min.y + 6.0f), IM_COL32(132, 148, 168, 255), "TRACKS");
+    dl->AddRectFilled(ImVec2(timeline_x0, area_min.y), ImVec2(canvas_max.x, area_min.y + kRulerHeight),
+                      IM_COL32(20, 25, 33, 255));
+
+    // Ruler ticks
+    const double step_sec = pick_ruler_step(pps);
+    const double t_start = scroll_x / pps;
+    const double t_end = (scroll_x + timeline_w) / pps;
+    const double first_tick = std::floor(t_start / step_sec) * step_sec;
+    dl->PushClipRect(ImVec2(timeline_x0, area_min.y), canvas_max, true);
+    for (double t = first_tick; t <= t_end + step_sec; t += step_sec) {
+        if (t < 0.0) continue;
+        const float x = timeline_x0 + static_cast<float>(t * pps) - scroll_x;
+        dl->AddLine(ImVec2(x, area_min.y + kRulerHeight - 10.0f), ImVec2(x, area_min.y + kRulerHeight),
+                    IM_COL32(132, 148, 168, 255), 1.0f);
+        dl->AddLine(ImVec2(x, area_min.y + kRulerHeight), ImVec2(x, canvas_max.y),
+                    IM_COL32(42, 51, 65, 140), 1.0f);
+        char lbl[16]{};
+        if (step_sec < 1.0) std::snprintf(lbl, sizeof(lbl), "%.2fs", t);
+        else std::snprintf(lbl, sizeof(lbl), "%02d:%02d", static_cast<int>(t) / 60, static_cast<int>(t) % 60);
+        dl->AddText(ImVec2(x + 4.0f, area_min.y + 4.0f), IM_COL32(132, 148, 168, 255), lbl);
+    }
+    dl->PopClipRect();
+
+    // Divider
+    dl->AddRectFilled(ImVec2(area_min.x, div_y0), ImVec2(canvas_max.x, audio_y0), IM_COL32(52, 63, 80, 255));
+
+    auto draw_row = [&](size_t ti, float y, float pane_y0, float pane_y1) {
+        const auto& tr = seq.tracks[ti];
+        const float y_max = y + kTrackHeight;
+        if (y_max < pane_y0 || y > pane_y1) return;
+        const ImU32 lane_col = (ti % 2 == 0) ? IM_COL32(17, 21, 28, 255) : IM_COL32(20, 25, 33, 255);
+        dl->PushClipRect(ImVec2(area_min.x, pane_y0), ImVec2(canvas_max.x, pane_y1), true);
+        dl->AddRectFilled(ImVec2(area_min.x, y), ImVec2(timeline_x0 - 1.0f, y_max), IM_COL32(22, 27, 35, 255));
+        dl->AddText(ImVec2(area_min.x + 10.0f, y + 8.0f), IM_COL32(200, 210, 224, 230), tr.name.c_str());
+        dl->AddRectFilled(ImVec2(timeline_x0, y), ImVec2(canvas_max.x, y_max), lane_col);
+        dl->PopClipRect();
+
+        dl->PushClipRect(ImVec2(timeline_x0, pane_y0), ImVec2(canvas_max.x, pane_y1), true);
+        for (const auto& c : tr.clips) {
+            const float x0 = timeline_x0 + static_cast<float>(c.timeline_start * pps) - scroll_x;
+            const float x1 = timeline_x0 + static_cast<float>(c.timeline_end() * pps) - scroll_x;
+            if (x1 < timeline_x0 || x0 > canvas_max.x) continue;
+            const ImVec2 cmin(std::max(timeline_x0, x0), y + 3.0f);
+            const ImVec2 cmax(std::min(canvas_max.x, std::max(x0 + 2.0f, x1)), y_max - 3.0f);
+            const bool is_fx = (c.kind == core::ClipKind::AdjustmentLayer);
+            const bool is_gen = (c.kind != core::ClipKind::Media);
+            const ImU32 fill = !c.enabled ? IM_COL32(48, 52, 58, 210)
+                               : is_fx ? IM_COL32(118, 46, 128, 230)
+                               : is_gen ? IM_COL32(78, 52, 122, 230)
+                               : (tr.type == core::TrackType::Video ? IM_COL32(34, 92, 110, 230)
+                                                                    : IM_COL32(96, 68, 30, 230));
+            const ImU32 bd = is_fx ? IM_COL32(236, 124, 245, 220)
+                             : is_gen ? IM_COL32(168, 124, 240, 220)
+                             : (tr.type == core::TrackType::Video ? IM_COL32(62, 184, 204, 220)
+                                                                  : IM_COL32(226, 154, 58, 220));
+            dl->AddRectFilled(cmin, cmax, fill, 5.0f);
+            if (tr.type == core::TrackType::Video && thumbs) {
+                if (const auto* media = project.find_media(c.media_id); media && media->has_video) {
+                    const double st = core::is_still_image_path(media->path) ? 0.0 : c.source_time_at(0.0);
+                    const ImTextureID ttex = thumbs->get_or_request(media->path, st);
+                    if (ttex != ImTextureID_Invalid) {
+                        dl->AddImageRounded(ttex, cmin, cmax, ImVec2(0, 0), ImVec2(1, 1),
+                                            IM_COL32(255, 255, 255, 110), 5.0f);
+                    }
+                }
+            } else if (tr.type == core::TrackType::Audio) {
+                draw_audio_waveform(dl, cmin, cmax, c, project.find_media(c.media_id),
+                                    c.volume * tr.volume, IM_COL32(240, 186, 98, 200));
+            }
+            dl->AddRect(cmin, cmax, bd, 5.0f, 0, 1.0f);
+            if (cmax.x - cmin.x > 24.0f) {
+                dl->PushClipRect(ImVec2(cmin.x + 4.0f, cmin.y + 2.0f),
+                                 ImVec2(cmax.x - 4.0f, cmax.y - 2.0f), true);
+                std::string label = c.label;
+                if (c.is_compound()) {
+                    const auto* cseq = project.find_sequence(*c.compound_timeline_id);
+                    label = "[CC] " + ((cseq && !cseq->name.empty()) ? cseq->name : c.label);
+                }
+                dl->AddText(ImVec2(cmin.x + 6.0f, cmin.y + 3.0f), IM_COL32(220, 228, 238, 235), label.c_str());
+                dl->PopClipRect();
+            }
+        }
+        dl->PopClipRect();
+    };
+
+    float vy = div_y0 - 2.0f - video_content_h + video_scroll_y;
+    for (size_t ti : video_indices) {
+        draw_row(ti, vy, body_y0, div_y0);
+        vy += kTrackHeight + kTrackGap;
+    }
+    float ay = audio_y0 + 2.0f - audio_scroll_y;
+    for (size_t ti : audio_indices) {
+        draw_row(ti, ay, audio_y0, audio_y1);
+        ay += kTrackHeight + kTrackGap;
+    }
+
+    // Allow clicking & immediately dragging the ruler/playhead without an extra focus click first
+    const ImVec2 mouse = ImGui::GetIO().MousePos;
+    const bool in_ruler = (mouse.x >= timeline_x0 && mouse.x <= canvas_max.x &&
+                           mouse.y >= area_min.y && mouse.y <= area_min.y + kRulerHeight);
+    if (in_ruler && ImGui::IsWindowHovered(ImGuiHoveredFlags_RootAndChildWindows) &&
+        ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+        const double new_t = std::max(0.0, static_cast<double>((mouse.x - timeline_x0 + scroll_x) / pps));
+        seq.saved_playhead = new_t;
+        out_clicked_ruler = true;
+        out_ruler_time = new_t;
+    }
+
+    // Playhead
+    const float ph_x = timeline_x0 + static_cast<float>(seq.saved_playhead * pps) - scroll_x;
+    if (ph_x >= timeline_x0 && ph_x <= canvas_max.x) {
+        dl->AddLine(ImVec2(ph_x, area_min.y + kRulerHeight - 2.0f), ImVec2(ph_x, canvas_max.y),
+                    IM_COL32(236, 96, 78, 190), 1.5f);
+    }
+    ImGui::Dummy(avail);
+}
+
+} // namespace
+
 void draw_timeline_panel(core::Project& project,
                          core::CommandStack& commands,
                          TimelineViewState& state,
@@ -38,6 +208,9 @@ void draw_timeline_panel(core::Project& project,
 
     // Render all OTHER open tabs first (if the user clicks/focuses one, request switch —
     // never fight a pending programmatic focus_tab_id switch!).
+    // Non-active timeline tab loop: if the user clicks the ruler of another visible timeline,
+    // immediately promote that tab AND hand off active playhead scrubbing seamlessly!
+    static bool handoff_ruler_scrub = false;
     const bool has_pending_focus = state.focus_tab_id.has_value();
     for (const auto tid : state.open_tab_ids) {
         if (tid == render_tid) continue;
@@ -59,9 +232,24 @@ void draw_timeline_panel(core::Project& project,
         }
         if (!open && !is_main) {
             state.request_close_tab_id = tid;
-        } else if (vis && !has_pending_focus &&
-                   ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows)) {
-            state.request_switch_tab_id = tid;
+        } else if (vis) {
+            bool clicked_ruler = false;
+            double ruler_t = 0.0;
+            if (auto* seq_mut = project.find_sequence(tid)) {
+                draw_inactive_sequence_view(project, *seq_mut, thumbs, clicked_ruler, ruler_t);
+            }
+            if (!has_pending_focus &&
+                (clicked_ruler ||
+                 ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) ||
+                 (ImGui::IsWindowHovered(ImGuiHoveredFlags_RootAndChildWindows) &&
+                  ImGui::IsMouseClicked(ImGuiMouseButton_Left)))) {
+                state.request_switch_tab_id = tid;
+                if (clicked_ruler) {
+                    state.playhead = ruler_t;
+                    state.playhead_scrubbed = true;
+                    handoff_ruler_scrub = true;
+                }
+            }
         }
         ImGui::End();
     }
@@ -461,6 +649,14 @@ void draw_timeline_panel(core::Project& project,
                            mouse.y >= area_min.y && mouse.y <= area_min.y + kRulerHeight);
     static bool scrubbing = false;
     static bool resume_after_scrub = false;
+    if (handoff_ruler_scrub) {
+        handoff_ruler_scrub = false;
+        if (ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+            scrubbing = true;
+            resume_after_scrub = state.playing;
+            state.playing = false;
+        }
+    }
     if (in_ruler && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
         scrubbing = true;
         resume_after_scrub = state.playing;
