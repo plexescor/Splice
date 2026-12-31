@@ -2533,8 +2533,8 @@ int run_splice_app(const std::string& media_path, int max_frames) {
             // AND zero overwrite race with the previous frame in flight!).
             tc.rotation_rad = rotation_deg * (3.14159265f / 180.0f);
             need_pipelined_preview = true;
-            last_preview_slot = preview_slot;
-            dirty = false;
+            // Do NOT clear `dirty` or switch `last_preview_slot` until vk.render_frame()
+            // confirms record_pre_pass actually executed (swapchain recreate can skip it).
         }
         const ImTextureID active_preview_tex =
             (last_preview_slot < 2 && preview_tex_ring[last_preview_slot] != ImTextureID_Invalid)
@@ -4453,6 +4453,7 @@ int run_splice_app(const std::string& media_path, int max_frames) {
             ImGui::End();
         }
 
+        bool pre_pass_ran = false;
         const bool rendered = vk.render_frame(
             0.055f, 0.067f, 0.086f, 1.0f,
             [&](VkCommandBuffer cmd) {
@@ -4486,7 +4487,12 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                                                   composited_ring[preview_slot],
                                                   preview_tc, cp);
                   })
-                : std::function<void(VkCommandBuffer)>{});
+                : std::function<void(VkCommandBuffer)>{},
+            &pre_pass_ran);
+        if (need_pipelined_preview && pre_pass_ran) {
+            last_preview_slot = preview_slot;
+            dirty = false;
+        }
         if (!rendered) {
             std::println(stderr, "Render failed: {}", vk.last_error());
             break;

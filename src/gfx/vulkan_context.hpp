@@ -55,7 +55,8 @@ public:
     // and `record_in_pass` inside the main VkRenderPass.
     bool render_frame(float r, float g, float b, float a,
                       const std::function<void(VkCommandBuffer)>& record_in_pass,
-                      const std::function<void(VkCommandBuffer)>& record_pre_pass = {});
+                      const std::function<void(VkCommandBuffer)>& record_pre_pass = {},
+                      bool* out_pre_pass_ran = nullptr);
 
     [[nodiscard]] uint32_t current_frame_index() const noexcept { return current_frame_; }
 

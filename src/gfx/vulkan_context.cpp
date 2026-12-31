@@ -907,7 +907,9 @@ bool VulkanContext::draw_clear_frame(float r, float g, float b, float a) {
 
 bool VulkanContext::render_frame(float r, float g, float b, float a,
                                  const std::function<void(VkCommandBuffer)>& record_in_pass,
-                                 const std::function<void(VkCommandBuffer)>& record_pre_pass) {
+                                 const std::function<void(VkCommandBuffer)>& record_pre_pass,
+                                 bool* out_pre_pass_ran) {
+    if (out_pre_pass_ran) *out_pre_pass_ran = false;
     if (framebuffer_resized_) {
         if (!recreate_swapchain()) {
             return true;
@@ -953,6 +955,7 @@ bool VulkanContext::render_frame(float r, float g, float b, float a,
 
     if (record_pre_pass) {
         record_pre_pass(cmd);
+        if (out_pre_pass_ran) *out_pre_pass_ran = true;
     }
 
     vkCmdBeginRenderPass(cmd, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
