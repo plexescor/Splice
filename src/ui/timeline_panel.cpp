@@ -23,7 +23,73 @@ void draw_timeline_panel(core::Project& project,
                          gfx::ThumbnailCache* thumbs) {
     state.playhead_scrubbed = false;
 
-    if (!ImGui::Begin("Timeline")) {
+    // Render each open timeline (main timeline + open compound clips) as true docked ImGui tabs
+    // sharing the same dock node — no nested sub-tab bar!
+    const core::TimelineId main_id = project.main_timeline_id;
+    const auto* main_seq = project.find_sequence(main_id);
+    const std::string main_name = (main_seq && !main_seq->name.empty()) ? main_seq->name : "Timeline";
+    const std::string main_win_title = main_name + "###Timeline";
+
+    // Capture dock ID of the main timeline window so new compound tabs dock right beside it.
+    static ImGuiID main_tl_dock_id = 0;
+
+    core::TimelineId render_tid = state.active_tab_id;
+    if (render_tid == 0) render_tid = main_id;
+
+    // Render all OTHER open tabs first (if the user clicks/focuses one, request switch —
+    // never fight a pending programmatic focus_tab_id switch!).
+    const bool has_pending_focus = state.focus_tab_id.has_value();
+    for (const auto tid : state.open_tab_ids) {
+        if (tid == render_tid) continue;
+        const auto* seq = project.find_sequence(tid);
+        if (!seq) continue;
+        const bool is_main = (tid == main_id);
+        const std::string title = is_main ? main_win_title : (seq->name + "###tl_seq_" + std::to_string(tid));
+        if (!is_main && main_tl_dock_id != 0) {
+            ImGui::SetNextWindowDockID(main_tl_dock_id, ImGuiCond_Appearing);
+        }
+        bool open = true;
+        if (has_pending_focus && *state.focus_tab_id == tid) {
+            ImGui::SetNextWindowFocus();
+        }
+        const bool vis = ImGui::Begin(title.c_str(), is_main ? nullptr : &open);
+        if (is_main) {
+            const ImGuiID did = ImGui::GetWindowDockID();
+            if (did != 0) main_tl_dock_id = did;
+        }
+        if (!open && !is_main) {
+            state.request_close_tab_id = tid;
+        } else if (vis && !has_pending_focus &&
+                   ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows)) {
+            state.request_switch_tab_id = tid;
+        }
+        ImGui::End();
+    }
+
+    // Now render the active timeline window itself!
+    const bool active_is_main = (render_tid == main_id);
+    const auto* active_seq = project.find_sequence(render_tid);
+    const std::string active_title = active_is_main
+                                         ? main_win_title
+                                         : ((active_seq ? active_seq->name : "Compound") +
+                                            "###tl_seq_" + std::to_string(render_tid));
+    if (!active_is_main && main_tl_dock_id != 0) {
+        ImGui::SetNextWindowDockID(main_tl_dock_id, ImGuiCond_Appearing);
+    }
+    if (has_pending_focus && *state.focus_tab_id == render_tid) {
+        ImGui::SetNextWindowFocus();
+        state.focus_tab_id.reset();
+    }
+    bool active_open = true;
+    const bool active_vis = ImGui::Begin(active_title.c_str(), active_is_main ? nullptr : &active_open);
+    if (active_is_main) {
+        const ImGuiID did = ImGui::GetWindowDockID();
+        if (did != 0) main_tl_dock_id = did;
+    }
+    if (!active_open && !active_is_main) {
+        state.request_close_tab_id = render_tid;
+    }
+    if (!active_vis) {
         ImGui::End();
         return;
     }
@@ -924,6 +990,11 @@ void draw_timeline_panel(core::Project& project,
                 }
                 std::string title =
                     clip.linked_clip.has_value() ? ("[L] " + clip.label) : clip.label;
+                if (clip.is_compound()) {
+                    const auto* seq = project.find_sequence(*clip.compound_timeline_id);
+                    const std::string cname = (seq && !seq->name.empty()) ? seq->name : clip.label;
+                    title = "[CC] " + cname;
+                }
                 if (is_disabled) {
                     title = "[OFF] " + title;
                 } else if (clip.speed <= 1e-4f) {
@@ -1146,6 +1217,17 @@ void draw_timeline_panel(core::Project& project,
                 }
             }
 
+            // Double-click a compound clip on the timeline to open its nested timeline tab
+            if (clip.is_compound() && !over_trans_hit && !over_edge_hit &&
+                canvas_hovered && mouse_in_pane &&
+                ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) &&
+                mouse.x >= cmin.x && mouse.x <= cmax.x &&
+                mouse.y >= cmin.y && mouse.y <= cmax.y) {
+                any_clip_clicked = true;
+                dragging_clip = false;
+                state.request_open_timeline_id = *clip.compound_timeline_id;
+            }
+
             // Click to select & begin drag-to-move (Shift+click toggles unlimited multi-selection)
             if (!over_trans_hit && !over_edge_hit && !dragging_edge && !dragging_trans &&
                 canvas_hovered && mouse_in_pane && !scrubbing && !dragging_volume &&
@@ -1302,6 +1384,17 @@ void draw_timeline_panel(core::Project& project,
         if (ImGui::MenuItem("Duplicate", "Ctrl+D")) action_duplicate_clips(project, commands, state);
         ImGui::Separator();
         if (ImGui::MenuItem("Link / Unlink", "Alt+L")) action_toggle_link(project, commands, state);
+        if (ImGui::MenuItem("Create Compound Clip", "Shift+N")) {
+            action_create_compound_clip(project, commands, state);
+        }
+        if (ctx_loc.clip && ctx_loc.clip->is_compound()) {
+            if (ImGui::MenuItem("Open Compound Timeline", "Enter")) {
+                state.request_open_timeline_id = *ctx_loc.clip->compound_timeline_id;
+            }
+            if (ImGui::MenuItem("Unpack Compound Clip", "Ctrl+Shift+N")) {
+                action_unpack_compound_clips(project, commands, state);
+            }
+        }
         if (ImGui::BeginMenu("Speed")) {
             auto set_sp = [&](float sp, bool rev) {
                 auto before = project.tracks;

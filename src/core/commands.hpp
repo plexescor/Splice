@@ -268,6 +268,31 @@ private:
     std::vector<MediaFolder> after_folders_;
 };
 
+// Atomic snapshot command for compound clip / nested timeline mutations
+// (create compound clip, rename/delete sequence, edit sequence list).
+class CompoundSnapshotCommand final : public Command {
+public:
+    CompoundSnapshotCommand(std::string label,
+                            std::vector<Track> before_tracks,
+                            std::vector<TimelineMarker> before_markers,
+                            std::vector<TimelineSequence> before_sequences,
+                            std::vector<Track> after_tracks,
+                            std::vector<TimelineMarker> after_markers,
+                            std::vector<TimelineSequence> after_sequences);
+    bool execute(Project& project) override;
+    void undo(Project& project) override;
+    [[nodiscard]] std::string name() const override { return label_; }
+
+private:
+    std::string label_;
+    std::vector<Track> before_tracks_;
+    std::vector<TimelineMarker> before_markers_;
+    std::vector<TimelineSequence> before_sequences_;
+    std::vector<Track> after_tracks_;
+    std::vector<TimelineMarker> after_markers_;
+    std::vector<TimelineSequence> after_sequences_;
+};
+
 // Splits all clips under the given playhead atomically as one command.
 class SplitUnderPlayheadCommand final : public Command {
 public:

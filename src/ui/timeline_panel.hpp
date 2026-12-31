@@ -66,6 +66,13 @@ struct TimelineViewState {
     bool playhead_scrubbed = false;
     std::optional<double> last_edit_time; // last split / delete / Q / E timestamp for ` jump shortcut
     bool scroll_to_playhead = false;      // one-shot horizontal scroll centering on playhead
+    std::optional<core::TimelineId> request_open_timeline_id; // set by Enter on a compound clip
+    bool request_close_active_tab = false;                    // set by Ctrl+W
+    std::vector<core::TimelineId> open_tab_ids;               // open timeline tabs (named from Project::sequences)
+    core::TimelineId active_tab_id = 0;                       // currently active tab ID
+    std::optional<core::TimelineId> request_switch_tab_id;    // set when user clicks a tab
+    std::optional<core::TimelineId> request_close_tab_id;     // set when user clicks a tab's 'x'
+    std::optional<core::TimelineId> focus_tab_id;             // one-shot ImGui::SetNextWindowFocus() target
     bool snap_enabled = true;
     bool audio_skim_enabled = false;
     bool show_overlap_indicator = true; // Highlight overlapping clips & linked overlaps in red
@@ -89,6 +96,8 @@ void draw_timeline_panel(core::Project& project,
 bool action_split(core::Project& project, core::CommandStack& commands, TimelineViewState& state);
 bool action_delete(core::Project& project, core::CommandStack& commands, TimelineViewState& state, bool ripple);
 bool action_close_all_gaps(core::Project& project, core::CommandStack& commands, TimelineViewState& state);
+bool action_create_compound_clip(core::Project& project, core::CommandStack& commands, TimelineViewState& state, core::FolderId folder_id = 0);
+bool action_unpack_compound_clips(core::Project& project, core::CommandStack& commands, TimelineViewState& state);
 bool action_ripple_trim_left(core::Project& project, core::CommandStack& commands, TimelineViewState& state);
 bool action_ripple_trim_right(core::Project& project, core::CommandStack& commands, TimelineViewState& state);
 bool action_toggle_link(core::Project& project, core::CommandStack& commands, TimelineViewState& state);

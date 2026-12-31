@@ -25,6 +25,7 @@ namespace splice::core {
 
 using MediaId = uint64_t;
 using FolderId = uint64_t;
+using TimelineId = uint64_t;
 using TrackId = uint64_t;
 using ClipId = uint64_t;
 
@@ -142,6 +143,7 @@ enum class ClipKind : uint8_t {
     LowerThird = 2,
     SolidColor = 3,
     AdjustmentLayer = 4,
+    Compound = 5,
 };
 
 enum class TransitionKind : uint8_t {
@@ -221,7 +223,15 @@ struct Clip {
     // Per-clip audio gain multiplier (0.0..2.0, multiplied with Track::volume)
     float volume = 1.0f;
 
-    [[nodiscard]] bool is_generator() const noexcept { return kind != ClipKind::Media; }
+    // Optional nested timeline reference for Compound clips (ClipKind::Compound)
+    std::optional<TimelineId> compound_timeline_id;
+
+    [[nodiscard]] bool is_compound() const noexcept {
+        return kind == ClipKind::Compound && compound_timeline_id.has_value();
+    }
+    [[nodiscard]] bool is_generator() const noexcept {
+        return kind != ClipKind::Media && kind != ClipKind::Compound;
+    }
     [[nodiscard]] bool is_adjustment_layer() const noexcept { return kind == ClipKind::AdjustmentLayer; }
 
     [[nodiscard]] double duration() const noexcept { return out_point - in_point; }
@@ -300,6 +310,32 @@ struct TimelineMarker {
     uint32_t color_rgba = 0xFF3B3BFF; // ImU32 ABGR (default red: R=255, G=59, B=59, A=255)
 };
 
+struct TimelineSequence {
+    TimelineId id = 0;
+    std::string name = "Timeline";
+    FolderId folder_id = 0; // 0 = root of Media Bin
+    std::vector<Track> tracks;
+    std::vector<TimelineMarker> markers;
+
+    // Per-sequence view state (saved when switching tabs)
+    double saved_playhead = 0.0;
+    float saved_zoom_pps = 60.0f;
+    float saved_scroll_x = 0.0f;
+    float saved_video_scroll_y = 0.0f;
+    float saved_audio_scroll_y = 0.0f;
+    float saved_video_pane_frac = 0.50f;
+
+    [[nodiscard]] double duration() const noexcept {
+        double max_end = 0.0;
+        for (const auto& t : tracks) {
+            for (const auto& c : t.clips) {
+                if (c.timeline_end() > max_end) max_end = c.timeline_end();
+            }
+        }
+        return max_end;
+    }
+};
+
 struct Project {
     std::string name = "Untitled";
     double fps = 60.0;
@@ -310,6 +346,12 @@ struct Project {
     std::vector<MediaFolder> media_folders;
     std::vector<Track> tracks;
     std::vector<TimelineMarker> markers;
+
+    // All timelines (main timeline + compound clip timelines).
+    // `tracks` and `markers` always hold the currently active timeline (`active_timeline_id`).
+    std::vector<TimelineSequence> sequences;
+    TimelineId main_timeline_id = 0;
+    TimelineId active_timeline_id = 0;
 
     // Saved per-project timeline view state
     double saved_playhead = 0.0;
@@ -326,6 +368,14 @@ struct Project {
     FolderId add_folder(std::string name, FolderId parent_id = 0, uint32_t color_rgba = 0xFF8C6B42u);
     [[nodiscard]] MediaFolder* find_folder(FolderId id) noexcept;
     [[nodiscard]] const MediaFolder* find_folder(FolderId id) const noexcept;
+    void ensure_main_timeline();
+    void sync_active_to_sequence();
+    bool switch_active_timeline(TimelineId id);
+    TimelineId add_sequence(std::string name, FolderId folder_id = 0);
+    [[nodiscard]] TimelineSequence* find_sequence(TimelineId id) noexcept;
+    [[nodiscard]] const TimelineSequence* find_sequence(TimelineId id) const noexcept;
+    [[nodiscard]] double sequence_duration(TimelineId id) const noexcept;
+    [[nodiscard]] bool sequence_references(TimelineId root_id, TimelineId target_id) const noexcept;
     TrackId add_track(std::string name, TrackType type);
     void renumber_default_tracks();
 

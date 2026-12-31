@@ -936,6 +936,18 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                 std::filesystem::copy_file(tp, dst1, std::filesystem::copy_options::overwrite_existing, ec);
             }
         }
+        // Save current view state into active sequence before writing project
+        project.ensure_main_timeline();
+        if (auto* cur_seq = project.find_sequence(project.active_timeline_id)) {
+            cur_seq->saved_playhead = tl_state.playhead;
+            cur_seq->saved_zoom_pps = tl_state.pixels_per_second;
+            cur_seq->saved_scroll_x = tl_state.scroll_x;
+            cur_seq->saved_video_scroll_y = tl_state.video_scroll_y;
+            cur_seq->saved_audio_scroll_y = tl_state.audio_scroll_y;
+            cur_seq->saved_video_pane_frac = tl_state.video_pane_frac;
+        }
+        project.sync_active_to_sequence();
+
         // Persist per-project timeline playhead, zoom, scroll, and divider state
         project.saved_playhead = tl_state.playhead;
         project.saved_zoom_pps = tl_state.pixels_per_second;
@@ -1048,9 +1060,16 @@ int run_splice_app(const std::string& media_path, int max_frames) {
     // (V1 first, then V2 on top, V3 on top, ...).
     // For true Cross Dissolve at a cut, emits BOTH clips simultaneously (outgoing A at 1.0,
     // incoming B blended on top with u in [0..1]) so it NEVER dips through black!
-    auto find_active_video_clips = [&](double t) -> std::vector<ActiveVideoLayer> {
-        std::vector<ActiveVideoLayer> layers;
-        for (auto it = project.tracks.rbegin(); it != project.tracks.rend(); ++it) {
+    // Resolve nested compound clip timelines recursively (max depth 8) so preview & export
+    // render compound clips seamlessly with their inner video layers.
+    std::function<void(const std::vector<splice::core::Track>&, double, float, int,
+                       std::vector<ActiveVideoLayer>&)>
+        collect_video_layers_recursive =
+            [&](const std::vector<splice::core::Track>& tracks,
+                double t, float parent_opacity, int depth,
+                std::vector<ActiveVideoLayer>& layers) {
+        if (depth > 8) return;
+        for (auto it = tracks.rbegin(); it != tracks.rend(); ++it) {
             if (it->type != splice::core::TrackType::Video || it->muted) {
                 continue;
             }
@@ -1060,6 +1079,15 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                 if (!c.enabled || !c.contains_time(t)) continue;
 
                 const double local_t = t - c.timeline_start;
+                if (c.is_compound()) {
+                    if (*c.compound_timeline_id == project.active_timeline_id) continue;
+                    const double inner_t = c.source_time_at(local_t);
+                    const float comp_op = (parent_opacity < 0.0f ? 1.0f : parent_opacity) * c.fade_multiplier(local_t);
+                    if (const auto* seq = project.find_sequence(*c.compound_timeline_id)) {
+                        collect_video_layers_recursive(seq->tracks, inner_t, comp_op, depth + 1, layers);
+                    }
+                    continue;
+                }
                 const double dur = std::max(1e-4, c.duration());
                 const double rem = dur - local_t;
                 bool emitted_dissolve = false;
@@ -1086,8 +1114,9 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                         const float u = u_lin * u_lin * (3.0f - 2.0f * u_lin); // smooth S-curve dissolve
                         const double next_spd = std::max(1e-4, static_cast<double>(std::abs(next_c->speed)));
                         const double partner_t = std::max(0.0, next_c->in_point - rem * next_spd);
-                        layers.push_back({&(*it), &c, -1.0, 1.0f, true});
-                        layers.push_back({&(*it), next_c, partner_t, u, true});
+                        const float op_mul = (parent_opacity < 0.0f) ? 1.0f : parent_opacity;
+                        layers.push_back({&(*it), &c, -1.0, op_mul, true});
+                        layers.push_back({&(*it), next_c, partner_t, op_mul * u, true});
                         emitted_dissolve = true;
                     }
                 }
@@ -1118,18 +1147,26 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                         if (const auto* pm = project.find_media(prev_c->media_id); pm && pm->duration > 0.1) {
                             partner_t = std::min(partner_t, std::max(0.0, pm->duration - 0.05));
                         }
-                        layers.push_back({&(*it), prev_c, partner_t, 1.0f, true});
-                        layers.push_back({&(*it), &c, -1.0, u, true});
+                        const float op_mul = (parent_opacity < 0.0f) ? 1.0f : parent_opacity;
+                        layers.push_back({&(*it), prev_c, partner_t, op_mul, true});
+                        layers.push_back({&(*it), &c, -1.0, op_mul * u, true});
                         emitted_dissolve = true;
                     }
                 }
 
                 if (!emitted_dissolve) {
-                    layers.push_back({&(*it), &c, -1.0, -1.0f, false});
+                    const double eff_src_override =
+                        (depth > 0 && !c.is_generator()) ? c.source_time_at(local_t) : -1.0;
+                    layers.push_back({&(*it), &c, eff_src_override, parent_opacity, false});
                 }
                 break;
             }
         }
+    };
+
+    auto find_active_video_clips = [&](double t) -> std::vector<ActiveVideoLayer> {
+        std::vector<ActiveVideoLayer> layers;
+        collect_video_layers_recursive(project.tracks, t, -1.0f, 0, layers);
         return layers;
     };
 
@@ -2040,30 +2077,57 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                 }
             }
             std::vector<splice::media::ActiveAudioFeed> feeds;
-            for (const auto& track : project.tracks) {
-                if (track.type != splice::core::TrackType::Audio || track.muted) {
-                    continue;
+            std::function<void(const std::vector<splice::core::Track>&, double, float, float, int)>
+                collect_audio_feeds = [&](const std::vector<splice::core::Track>& tracks,
+                                          double t, float parent_gain, float parent_speed, int depth) {
+                if (depth > 8) return;
+                bool local_solo = false;
+                for (const auto& st : tracks) {
+                    if (st.type == splice::core::TrackType::Audio && st.solo) {
+                        local_solo = true;
+                        break;
+                    }
                 }
-                if (any_solo && !track.solo) {
-                    continue;
-                }
-                for (const auto& c : track.clips) {
-                    if (c.enabled && c.contains_time(tl_state.playhead)) {
+                for (const auto& track : tracks) {
+                    if (track.muted) continue;
+                    if (track.type == splice::core::TrackType::Audio && local_solo && !track.solo) {
+                        continue;
+                    }
+                    for (const auto& c : track.clips) {
+                        if (!c.enabled || !c.contains_time(t)) continue;
+                        const double local_t = t - c.timeline_start;
+                        if (c.is_compound()) {
+                            if (*c.compound_timeline_id == project.active_timeline_id) continue;
+                            const double eff_sp = (c.reversed ? -static_cast<double>(c.speed) : static_cast<double>(c.speed)) *
+                                                  static_cast<double>(parent_speed);
+                            if (eff_sp > 1e-4) {
+                                if (const auto* seq = project.find_sequence(*c.compound_timeline_id)) {
+                                    collect_audio_feeds(seq->tracks, c.source_time_at(local_t),
+                                                        parent_gain * c.volume * c.fade_multiplier(local_t),
+                                                        static_cast<float>(eff_sp), depth + 1);
+                                }
+                            }
+                            continue;
+                        }
+                        if (track.type != splice::core::TrackType::Audio) continue;
                         const double eff_sp = (c.reversed ? -static_cast<double>(c.speed) : static_cast<double>(c.speed)) *
-                                              static_cast<double>(std::max(0.01f, tl_state.playback_speed));
+                                              static_cast<double>(parent_speed);
                         if (std::abs(eff_sp) > 1e-4 && eff_sp > 0.0) {
                             if (const auto* am = project.find_media(c.media_id)) {
-                                const double asrc_t = c.source_time_at(tl_state.playhead - c.timeline_start);
-                                const float fade_g = c.fade_multiplier(tl_state.playhead - c.timeline_start);
+                                const double asrc_t = c.source_time_at(local_t);
+                                const float fade_g = c.fade_multiplier(local_t);
                                 feeds.push_back({track.id, c.id, am->path, c.audio_stream_index,
-                                                 asrc_t, c.volume * track.volume * fade_g,
+                                                 asrc_t, parent_gain * c.volume * track.volume * fade_g,
                                                  static_cast<float>(eff_sp)});
                             }
                         }
                         break;
                     }
                 }
-            }
+            };
+            collect_audio_feeds(project.tracks, tl_state.playhead, 1.0f,
+                                std::max(0.01f, tl_state.playback_speed), 0);
+            (void)any_solo;
             audio_player.set_volume(master_volume);
             if (tl_state.playhead_scrubbed && tl_state.audio_skim_enabled) {
                 const double now_skim = ImGui::GetTime();
@@ -2184,7 +2248,9 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                         cached_preview_override = nullptr;
                         dirty = true;
                     }
-                    const double src_t = active->source_time_at(tl_state.playhead - active->timeline_start);
+                    const double src_t = (active_layers[0].override_src_time >= 0.0)
+                                             ? active_layers[0].override_src_time
+                                             : active->source_time_at(tl_state.playhead - active->timeline_start);
                     const bool path_changed = settings.decode_on_main_thread
                                                   ? (active_video_path != vmedia->path || !decoder.is_open())
                                                   : (!async_decoder.is_open() || async_decoder.path() != vmedia->path);
@@ -3052,7 +3118,93 @@ int run_splice_app(const std::string& media_path, int max_frames) {
         }
         ImGui::End();
 
-        // Core panel 2: Timeline
+        // Core panel 2: Timeline (with nested compound clip tab switching / Ctrl+W closing)
+        project.ensure_main_timeline();
+        if (tl_state.open_tab_ids.empty()) {
+            tl_state.open_tab_ids.push_back(project.main_timeline_id);
+        }
+        // Drop any stale tab IDs (e.g. after Ctrl+Z undoing compound clip creation)
+        std::erase_if(tl_state.open_tab_ids, [&](splice::core::TimelineId tid) {
+            return project.find_sequence(tid) == nullptr;
+        });
+        if (tl_state.open_tab_ids.empty()) {
+            tl_state.open_tab_ids.push_back(project.main_timeline_id);
+        }
+        tl_state.active_tab_id = project.active_timeline_id;
+
+        auto switch_to_tab = [&](splice::core::TimelineId dst_id) {
+            if (dst_id == 0 || !project.find_sequence(dst_id)) return;
+            if (std::find(tl_state.open_tab_ids.begin(), tl_state.open_tab_ids.end(), dst_id) ==
+                tl_state.open_tab_ids.end()) {
+                tl_state.open_tab_ids.push_back(dst_id);
+            }
+            if (dst_id != project.active_timeline_id) {
+                if (auto* cur = project.find_sequence(project.active_timeline_id)) {
+                    cur->saved_playhead = tl_state.playhead;
+                    cur->saved_zoom_pps = tl_state.pixels_per_second;
+                    cur->saved_scroll_x = tl_state.scroll_x;
+                    cur->saved_video_scroll_y = tl_state.video_scroll_y;
+                    cur->saved_audio_scroll_y = tl_state.audio_scroll_y;
+                    cur->saved_video_pane_frac = tl_state.video_pane_frac;
+                }
+                project.switch_active_timeline(dst_id);
+                if (const auto* dst = project.find_sequence(dst_id)) {
+                    tl_state.playhead = std::max(0.0, dst->saved_playhead);
+                    tl_state.pixels_per_second = std::max(0.05f, dst->saved_zoom_pps);
+                    tl_state.scroll_x = std::max(0.0f, dst->saved_scroll_x);
+                    tl_state.video_scroll_y = std::max(0.0f, dst->saved_video_scroll_y);
+                    tl_state.audio_scroll_y = std::max(0.0f, dst->saved_audio_scroll_y);
+                    tl_state.video_pane_frac = std::clamp(dst->saved_video_pane_frac, 0.1f, 0.9f);
+                }
+                tl_state.clear_selection();
+                tl_state.playing = false;
+                tl_state.playhead_scrubbed = false;
+                async_decoder.close();
+                decoder.close();
+                active_video_path.clear();
+                last_decoded_src_time = -1.0;
+                last_layer_sig = 0;
+                await_scrub_frame = false;
+                multi_await_scrub_frame = false;
+                dirty = true;
+                tl_state.active_tab_id = dst_id;
+                tl_state.focus_tab_id = dst_id;
+            }
+        };
+
+        auto close_tab = [&](splice::core::TimelineId close_id) {
+            if (tl_state.open_tab_ids.size() <= 1) return;
+            auto it = std::find(tl_state.open_tab_ids.begin(), tl_state.open_tab_ids.end(), close_id);
+            if (it == tl_state.open_tab_ids.end()) return;
+            const bool was_active = (close_id == project.active_timeline_id);
+            const size_t idx = static_cast<size_t>(it - tl_state.open_tab_ids.begin());
+            tl_state.open_tab_ids.erase(it);
+            if (was_active) {
+                const size_t next_idx = (idx > 0) ? (idx - 1) : 0;
+                switch_to_tab(tl_state.open_tab_ids[next_idx]);
+            }
+        };
+
+        if (tl_state.request_open_timeline_id.has_value()) {
+            const auto oid = *tl_state.request_open_timeline_id;
+            tl_state.request_open_timeline_id.reset();
+            switch_to_tab(oid);
+        }
+        if (tl_state.request_switch_tab_id.has_value()) {
+            const auto sid = *tl_state.request_switch_tab_id;
+            tl_state.request_switch_tab_id.reset();
+            switch_to_tab(sid);
+        }
+        if (tl_state.request_close_tab_id.has_value()) {
+            const auto cid = *tl_state.request_close_tab_id;
+            tl_state.request_close_tab_id.reset();
+            close_tab(cid);
+        }
+        if (tl_state.request_close_active_tab) {
+            tl_state.request_close_active_tab = false;
+            close_tab(project.active_timeline_id);
+        }
+
         tl_state.show_overlap_indicator = settings.show_overlap_indicator;
         tl_state.scroll_speed = settings.timeline_scroll_speed;
         tl_state.touchpad_scroll_speed = settings.touchpad_scroll_speed;
@@ -3243,15 +3395,25 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                 }
                 ImGui::Separator();
 
-                // Collect child folders and media items inside active_media_folder_id
+                // Collect child folders, timelines (main + compound clips), and media items inside active_media_folder_id
+                project.ensure_main_timeline();
                 std::vector<const splice::core::MediaFolder*> visible_folders;
                 for (const auto& fd : project.media_folders) {
                     if (fd.parent_id == active_media_folder_id) visible_folders.push_back(&fd);
+                }
+                std::vector<const splice::core::TimelineSequence*> visible_seqs;
+                for (const auto& sq : project.sequences) {
+                    if (sq.folder_id == active_media_folder_id) visible_seqs.push_back(&sq);
                 }
                 std::vector<const splice::core::MediaItem*> visible_media;
                 for (const auto& mi : project.media_bin) {
                     if (mi.folder_id == active_media_folder_id) visible_media.push_back(&mi);
                 }
+
+                static splice::core::TimelineId ctx_seq_id = 0;
+                static splice::core::TimelineId rename_seq_id = 0;
+                static char rename_seq_buf[128]{};
+                static bool open_rename_seq_popup = false;
 
                 // Right-click on empty Media Bin area
                 if (ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByPopup) &&
@@ -3274,7 +3436,7 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                     ImGui::EndPopup();
                 }
 
-                if (visible_folders.empty() && visible_media.empty()) {
+                if (visible_folders.empty() && visible_seqs.empty() && visible_media.empty()) {
                     ImGui::TextDisabled(active_media_folder_id == 0
                                             ? "No media imported. Click Import Media, + Folder, or drop files onto the window."
                                             : "Empty folder. Drag items here or drop files onto the window.");
@@ -3412,6 +3574,135 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                                 ImGui::Separator();
                                 if (ImGui::MenuItem("Delete Folder (keep files on disk)")) {
                                     delete_virtual_folder(fmut->id);
+                                }
+                            }
+                            ImGui::EndPopup();
+                        }
+
+                        ImGui::PopID();
+                        col = (col + 1) % cols;
+                    }
+
+                    // Draw timeline cards (main Timeline + Compound Clip timelines)
+                    for (const auto* sq : visible_seqs) {
+                        if (col > 0) ImGui::SameLine(0.0f, gap);
+                        ImGui::PushID(static_cast<int>(sq->id + 0x300000));
+
+                        const ImVec2 p0 = ImGui::GetCursorScreenPos();
+                        const ImVec2 p1(p0.x + card_w, p0.y + card_h);
+                        const ImVec2 t1(p1.x, p0.y + thumb_h);
+
+                        ImGui::InvisibleButton("##seq_card", ImVec2(card_w, card_h));
+                        const bool hov = ImGui::IsItemHovered();
+                        const bool is_main_tl = (sq->id == project.main_timeline_id);
+                        const bool is_active_tl = (sq->id == project.active_timeline_id);
+                        const ImU32 bg_col = is_main_tl ? IM_COL32(28, 62, 76, 255) : IM_COL32(62, 46, 108, 255);
+                        const ImU32 bd_col = is_active_tl ? IM_COL32(255, 255, 255, 255)
+                                                          : (is_main_tl ? IM_COL32(62, 184, 204, 255)
+                                                                        : IM_COL32(168, 124, 240, 255));
+
+                        dl->AddRectFilled(p0, p1,
+                                          hov ? IM_COL32(36, 44, 58, 255) : IM_COL32(22, 27, 35, 255),
+                                          6.0f);
+                        dl->AddRectFilled(p0, t1, bg_col, 6.0f, ImDrawFlags_RoundCornersTop);
+                        const char* seq_lbl = is_main_tl ? "TIMELINE" : "COMPOUND";
+                        const ImVec2 ssz = ImGui::CalcTextSize(seq_lbl);
+                        dl->AddText(ImVec2((p0.x + p1.x - ssz.x) * 0.5f, (p0.y + t1.y - ssz.y) * 0.5f),
+                                    IM_COL32(236, 242, 252, 235), seq_lbl);
+
+                        // Top-left badge (TL / CC)
+                        dl->AddRectFilled(ImVec2(p0.x + 5.0f, p0.y + 5.0f),
+                                          ImVec2(p0.x + 30.0f, p0.y + 21.0f),
+                                          IM_COL32(10, 13, 18, 210), 3.0f);
+                        dl->AddText(ImVec2(p0.x + 9.0f, p0.y + 5.0f), bd_col, is_main_tl ? "TL" : "CC");
+
+                        // Duration pill
+                        const double sdur = project.sequence_duration(sq->id);
+                        char sdur_buf[16]{};
+                        std::snprintf(sdur_buf, sizeof(sdur_buf), "%02d:%02d",
+                                      static_cast<int>(sdur) / 60, static_cast<int>(sdur) % 60);
+                        const ImVec2 dsz = ImGui::CalcTextSize(sdur_buf);
+                        dl->AddRectFilled(ImVec2(t1.x - dsz.x - 10.0f, t1.y - dsz.y - 6.0f),
+                                          ImVec2(t1.x - 4.0f, t1.y - 3.0f),
+                                          IM_COL32(10, 13, 18, 215), 3.0f);
+                        dl->AddText(ImVec2(t1.x - dsz.x - 7.0f, t1.y - dsz.y - 5.0f),
+                                    IM_COL32(236, 240, 246, 245), sdur_buf);
+
+                        // Name
+                        dl->PushClipRect(ImVec2(p0.x + 6.0f, t1.y + 4.0f),
+                                         ImVec2(p1.x - 6.0f, p1.y - 4.0f), true);
+                        dl->AddText(ImVec2(p0.x + 6.0f, t1.y + 7.0f),
+                                    IM_COL32(226, 232, 240, 255), sq->name.c_str());
+                        dl->PopClipRect();
+
+                        dl->AddRect(p0, p1, bd_col, 6.0f, 0, (hov || is_active_tl) ? 2.0f : 1.1f);
+
+                        if (hov && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+                            tl_state.request_open_timeline_id = sq->id;
+                        } else if (hov && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
+                            ctx_seq_id = sq->id;
+                            ImGui::OpenPopup("##seq_ctx_menu");
+                        } else if (hov && splice::ui::tooltips_enabled()) {
+                            ImGui::SetTooltip("%s (%s)\nDouble-click to open tab  •  Right-click to rename/move/delete",
+                                              sq->name.c_str(), sdur_buf);
+                        }
+
+                        if (ImGui::BeginPopup("##seq_ctx_menu")) {
+                            if (auto* smut = project.find_sequence(ctx_seq_id)) {
+                                if (ImGui::MenuItem("Open in Timeline Tab")) {
+                                    tl_state.request_open_timeline_id = smut->id;
+                                }
+                                if (ImGui::MenuItem("Rename...")) {
+                                    rename_seq_id = smut->id;
+                                    std::snprintf(rename_seq_buf, sizeof(rename_seq_buf), "%s", smut->name.c_str());
+                                    open_rename_seq_popup = true;
+                                }
+                                if (ImGui::BeginMenu("Move to Folder")) {
+                                    if (ImGui::MenuItem("Root", nullptr, smut->folder_id == 0)) {
+                                        auto bt = project.tracks;
+                                        auto bm = project.markers;
+                                        auto bs = project.sequences;
+                                        smut->folder_id = 0;
+                                        cmd_stack.execute(
+                                            std::make_unique<splice::core::CompoundSnapshotCommand>(
+                                                "Move Timeline to Folder", bt, bm, bs,
+                                                project.tracks, project.markers, project.sequences),
+                                            project);
+                                    }
+                                    for (const auto& fd : project.media_folders) {
+                                        if (ImGui::MenuItem(fd.name.c_str(), nullptr, smut->folder_id == fd.id)) {
+                                            auto bt = project.tracks;
+                                            auto bm = project.markers;
+                                            auto bs = project.sequences;
+                                            smut->folder_id = fd.id;
+                                            cmd_stack.execute(
+                                                std::make_unique<splice::core::CompoundSnapshotCommand>(
+                                                    "Move Timeline to Folder", bt, bm, bs,
+                                                    project.tracks, project.markers, project.sequences),
+                                                project);
+                                        }
+                                    }
+                                    ImGui::EndMenu();
+                                }
+                                if (smut->id != project.main_timeline_id) {
+                                    ImGui::Separator();
+                                    if (ImGui::MenuItem("Delete Compound Timeline (keep media on disk)")) {
+                                        auto bt = project.tracks;
+                                        auto bm = project.markers;
+                                        auto bs = project.sequences;
+                                        const auto del_id = smut->id;
+                                        if (project.active_timeline_id == del_id) {
+                                            project.switch_active_timeline(project.main_timeline_id);
+                                        }
+                                        std::erase_if(project.sequences, [&](const splice::core::TimelineSequence& s) {
+                                            return s.id == del_id;
+                                        });
+                                        cmd_stack.execute(
+                                            std::make_unique<splice::core::CompoundSnapshotCommand>(
+                                                "Delete Compound Timeline", bt, bm, bs,
+                                                project.tracks, project.markers, project.sequences),
+                                            project);
+                                    }
                                 }
                             }
                             ImGui::EndPopup();
@@ -3679,6 +3970,40 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                             mb_marquee_active = false;
                         }
                     }
+                }
+
+                if (open_rename_seq_popup) {
+                    ImGui::OpenPopup("Rename Timeline##seq_rename");
+                    open_rename_seq_popup = false;
+                }
+                if (ImGui::BeginPopupModal("Rename Timeline##seq_rename", nullptr,
+                                             ImGuiWindowFlags_AlwaysAutoResize)) {
+                    ImGui::SetNextItemWidth(240.0f);
+                    const bool enter = ImGui::InputText("Name", rename_seq_buf, sizeof(rename_seq_buf),
+                                                        ImGuiInputTextFlags_EnterReturnsTrue |
+                                                            ImGuiInputTextFlags_AutoSelectAll);
+                    if (enter || ImGui::Button("OK")) {
+                        if (auto* smut = project.find_sequence(rename_seq_id)) {
+                            const std::string new_name(rename_seq_buf);
+                            if (!new_name.empty() && new_name != smut->name) {
+                                auto bt = project.tracks;
+                                auto bm = project.markers;
+                                auto bs = project.sequences;
+                                smut->name = new_name;
+                                cmd_stack.execute(
+                                    std::make_unique<splice::core::CompoundSnapshotCommand>(
+                                        "Rename Timeline", bt, bm, bs,
+                                        project.tracks, project.markers, project.sequences),
+                                    project);
+                            }
+                        }
+                        ImGui::CloseCurrentPopup();
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::Button("Cancel")) {
+                        ImGui::CloseCurrentPopup();
+                    }
+                    ImGui::EndPopup();
                 }
 
                 if (open_rename_folder_popup) {
@@ -4038,6 +4363,9 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                 if (proj_load_job.ok.load()) {
                     reset_media_runtime_state();
                     project = std::move(proj_load_job.loaded_project);
+                    project.ensure_main_timeline();
+                    tl_state.open_tab_ids = {project.main_timeline_id};
+                    tl_state.active_tab_id = project.main_timeline_id;
                     tl_state.playhead = std::max(0.0, project.saved_playhead);
                     tl_state.pixels_per_second = std::max(0.05f, project.saved_zoom_pps);
                     tl_state.scroll_x = std::max(0.0f, project.saved_scroll_x);

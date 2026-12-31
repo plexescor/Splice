@@ -194,6 +194,109 @@ const MediaFolder* Project::find_folder(FolderId id) const noexcept {
     return nullptr;
 }
 
+void Project::ensure_main_timeline() {
+    if (main_timeline_id != 0 && find_sequence(main_timeline_id) != nullptr) {
+        if (active_timeline_id == 0 || find_sequence(active_timeline_id) == nullptr) {
+            active_timeline_id = main_timeline_id;
+        }
+        return;
+    }
+    TimelineSequence main_seq{};
+    main_seq.id = (main_timeline_id != 0) ? main_timeline_id : next_id();
+    main_seq.name = "Timeline";
+    main_seq.folder_id = 0;
+    main_seq.tracks = tracks;
+    main_seq.markers = markers;
+    main_timeline_id = main_seq.id;
+    active_timeline_id = main_seq.id;
+    sequences.insert(sequences.begin(), std::move(main_seq));
+}
+
+void Project::sync_active_to_sequence() {
+    ensure_main_timeline();
+    if (auto* seq = find_sequence(active_timeline_id)) {
+        seq->tracks = tracks;
+        seq->markers = markers;
+    }
+}
+
+bool Project::switch_active_timeline(TimelineId id) {
+    ensure_main_timeline();
+    if (id == active_timeline_id) return true;
+    auto* dst = find_sequence(id);
+    if (!dst) return false;
+    // Save current active timeline first
+    if (auto* cur = find_sequence(active_timeline_id)) {
+        cur->tracks = tracks;
+        cur->markers = markers;
+    }
+    // Load target timeline into active tracks/markers
+    tracks = dst->tracks;
+    markers = dst->markers;
+    active_timeline_id = id;
+    return true;
+}
+
+TimelineId Project::add_sequence(std::string name, FolderId folder_id) {
+    ensure_main_timeline();
+    TimelineSequence seq{};
+    seq.id = next_id();
+    seq.name = std::move(name);
+    seq.folder_id = folder_id;
+    sequences.push_back(std::move(seq));
+    return sequences.back().id;
+}
+
+TimelineSequence* Project::find_sequence(TimelineId id) noexcept {
+    for (auto& s : sequences) {
+        if (s.id == id) return &s;
+    }
+    return nullptr;
+}
+
+const TimelineSequence* Project::find_sequence(TimelineId id) const noexcept {
+    for (const auto& s : sequences) {
+        if (s.id == id) return &s;
+    }
+    return nullptr;
+}
+
+double Project::sequence_duration(TimelineId id) const noexcept {
+    if (id == active_timeline_id) {
+        return duration();
+    }
+    if (const auto* s = find_sequence(id)) {
+        return s->duration();
+    }
+    return 0.0;
+}
+
+bool Project::sequence_references(TimelineId root_id, TimelineId target_id) const noexcept {
+    if (root_id == 0 || target_id == 0) return false;
+    if (root_id == target_id) return true;
+    std::vector<TimelineId> stack = {root_id};
+    std::vector<TimelineId> visited;
+    while (!stack.empty()) {
+        const TimelineId cur = stack.back();
+        stack.pop_back();
+        if (std::find(visited.begin(), visited.end(), cur) != visited.end()) continue;
+        visited.push_back(cur);
+        const auto& trs = (cur == active_timeline_id)
+                              ? tracks
+                              : (find_sequence(cur) ? find_sequence(cur)->tracks : tracks);
+        if (cur != active_timeline_id && !find_sequence(cur)) continue;
+        for (const auto& tr : trs) {
+            for (const auto& c : tr.clips) {
+                if (c.is_compound()) {
+                    if (*c.compound_timeline_id == target_id) return true;
+                    stack.push_back(*c.compound_timeline_id);
+                }
+            }
+        }
+    }
+    return false;
+}
+
 TrackId Project::add_track(std::string name, TrackType type) {
     Track t{};
     t.id = next_id();

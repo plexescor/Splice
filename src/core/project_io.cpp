@@ -137,78 +137,105 @@ bool save_project(const Project& project, const std::string& path, std::string* 
             << m.folder_id << '\n';
     }
 
-    for (const auto& t : project.tracks) {
-        out << "TRACK|" << t.id << '|'
-            << escape_field(t.name) << '|'
-            << static_cast<int>(t.type) << '|'
-            << (t.muted ? 1 : 0) << '|'
-            << (t.locked ? 1 : 0) << '|'
-            << (t.sync_locked ? 1 : 0) << '|'
-            << static_cast<int>(t.blend_mode) << '|'
-            << t.opacity << '|'
-            << t.volume << '|'
-            << (t.solo ? 1 : 0) << '\n';
+    auto write_track_list = [&](const std::vector<Track>& tracks) {
+        for (const auto& t : tracks) {
+            out << "TRACK|" << t.id << '|'
+                << escape_field(t.name) << '|'
+                << static_cast<int>(t.type) << '|'
+                << (t.muted ? 1 : 0) << '|'
+                << (t.locked ? 1 : 0) << '|'
+                << (t.sync_locked ? 1 : 0) << '|'
+                << static_cast<int>(t.blend_mode) << '|'
+                << t.opacity << '|'
+                << t.volume << '|'
+                << (t.solo ? 1 : 0) << '\n';
 
-        for (const auto& c : t.clips) {
-            out << "CLIP|" << c.id << '|'
-                << c.media_id << '|'
-                << c.track_id << '|'
-                << escape_field(c.label) << '|'
-                << c.timeline_start << '|'
-                << c.in_point << '|'
-                << c.out_point << '|'
-                << (c.linked_clip.has_value() ? *c.linked_clip : 0) << '|'
-                << c.audio_stream_index << '|'
-                << c.fade_in << '|'
-                << c.fade_out << '\n';
+            for (const auto& c : t.clips) {
+                out << "CLIP|" << c.id << '|'
+                    << c.media_id << '|'
+                    << c.track_id << '|'
+                    << escape_field(c.label) << '|'
+                    << c.timeline_start << '|'
+                    << c.in_point << '|'
+                    << c.out_point << '|'
+                    << (c.linked_clip.has_value() ? *c.linked_clip : 0) << '|'
+                    << c.audio_stream_index << '|'
+                    << c.fade_in << '|'
+                    << c.fade_out << '\n';
 
-            {
-                // Always persist full extended clip metadata so no property is ever lost.
-                const auto& tp = c.text_props;
-                out << "CLIPEXT|"
-                    << static_cast<int>(c.kind) << '|'
-                    << escape_field(tp.text) << '|'
-                    << escape_field(tp.subtitle) << '|'
-                    << escape_field(tp.font_name) << '|'
-                    << tp.font_size << '|'
-                    << tp.color[0] << '|' << tp.color[1] << '|' << tp.color[2] << '|' << tp.color[3] << '|'
-                    << tp.bg_color[0] << '|' << tp.bg_color[1] << '|' << tp.bg_color[2] << '|' << tp.bg_color[3] << '|'
-                    << tp.accent_color[0] << '|' << tp.accent_color[1] << '|' << tp.accent_color[2] << '|' << tp.accent_color[3] << '|'
-                    << (tp.bg_enabled ? 1 : 0) << '|'
-                    << static_cast<int>(c.transition_in) << '|' << c.transition_in_dur << '|'
-                    << static_cast<int>(c.transition_out) << '|' << c.transition_out_dur << '|'
-                    << c.blur_strength << '|' << c.vignette_strength << '|' << c.vignette_radius << '|'
-                    << (c.enabled ? 1 : 0) << '|' << c.speed << '|' << (c.reversed ? 1 : 0) << '|'
-                    << c.crop_left << '|' << c.crop_right << '|' << c.crop_top << '|'
-                    << c.crop_bottom << '|' << c.crop_feather << '|'
-                    << (c.chroma_enabled ? 1 : 0) << '|'
-                    << c.chroma_color[0] << '|' << c.chroma_color[1] << '|' << c.chroma_color[2] << '|'
-                    << c.chroma_similarity << '|' << c.chroma_smoothness << '|' << c.chroma_spill << '|'
-                    << c.volume << '\n';
+                {
+                    // Always persist full extended clip metadata so no property is ever lost.
+                    const auto& tp = c.text_props;
+                    out << "CLIPEXT|"
+                        << static_cast<int>(c.kind) << '|'
+                        << escape_field(tp.text) << '|'
+                        << escape_field(tp.subtitle) << '|'
+                        << escape_field(tp.font_name) << '|'
+                        << tp.font_size << '|'
+                        << tp.color[0] << '|' << tp.color[1] << '|' << tp.color[2] << '|' << tp.color[3] << '|'
+                        << tp.bg_color[0] << '|' << tp.bg_color[1] << '|' << tp.bg_color[2] << '|' << tp.bg_color[3] << '|'
+                        << tp.accent_color[0] << '|' << tp.accent_color[1] << '|' << tp.accent_color[2] << '|' << tp.accent_color[3] << '|'
+                        << (tp.bg_enabled ? 1 : 0) << '|'
+                        << static_cast<int>(c.transition_in) << '|' << c.transition_in_dur << '|'
+                        << static_cast<int>(c.transition_out) << '|' << c.transition_out_dur << '|'
+                        << c.blur_strength << '|' << c.vignette_strength << '|' << c.vignette_radius << '|'
+                        << (c.enabled ? 1 : 0) << '|' << c.speed << '|' << (c.reversed ? 1 : 0) << '|'
+                        << c.crop_left << '|' << c.crop_right << '|' << c.crop_top << '|'
+                        << c.crop_bottom << '|' << c.crop_feather << '|'
+                        << (c.chroma_enabled ? 1 : 0) << '|'
+                        << c.chroma_color[0] << '|' << c.chroma_color[1] << '|' << c.chroma_color[2] << '|'
+                        << c.chroma_similarity << '|' << c.chroma_smoothness << '|' << c.chroma_spill << '|'
+                        << c.volume << '|'
+                        << (c.compound_timeline_id.has_value() ? *c.compound_timeline_id : 0ULL) << '\n';
+                }
+
+                write_keyframe_track(out, "pos_x", c.effects.pos_x, 0.0f);
+                write_keyframe_track(out, "pos_y", c.effects.pos_y, 0.0f);
+                write_keyframe_track(out, "scale_x", c.effects.scale_x, 1.0f);
+                write_keyframe_track(out, "scale_y", c.effects.scale_y, 1.0f);
+                write_keyframe_track(out, "rotation_deg", c.effects.rotation_deg, 0.0f);
+                write_keyframe_track(out, "brightness", c.effects.brightness, 0.0f);
+                write_keyframe_track(out, "contrast", c.effects.contrast, 1.0f);
+                write_keyframe_track(out, "saturation", c.effects.saturation, 1.0f);
+                write_keyframe_track(out, "opacity", c.effects.opacity, 1.0f);
+                write_keyframe_track(out, "blur_strength", c.effects.blur_strength, 0.0f);
+                write_keyframe_track(out, "vignette_strength", c.effects.vignette_strength, 0.0f);
+                write_keyframe_track(out, "vignette_radius", c.effects.vignette_radius, 0.68f);
+                write_keyframe_track(out, "crop_left", c.effects.crop_left, 0.0f);
+                write_keyframe_track(out, "crop_right", c.effects.crop_right, 0.0f);
+                write_keyframe_track(out, "crop_top", c.effects.crop_top, 0.0f);
+                write_keyframe_track(out, "crop_bottom", c.effects.crop_bottom, 0.0f);
+                write_keyframe_track(out, "crop_feather", c.effects.crop_feather, 0.0f);
+                write_keyframe_track(out, "speed", c.effects.speed, 1.0f);
+                write_keyframe_track(out, "chroma_similarity", c.effects.chroma_similarity, 0.40f);
+                write_keyframe_track(out, "chroma_smoothness", c.effects.chroma_smoothness, 0.10f);
+                write_keyframe_track(out, "chroma_spill", c.effects.chroma_spill, 0.50f);
             }
-
-            write_keyframe_track(out, "pos_x", c.effects.pos_x, 0.0f);
-            write_keyframe_track(out, "pos_y", c.effects.pos_y, 0.0f);
-            write_keyframe_track(out, "scale_x", c.effects.scale_x, 1.0f);
-            write_keyframe_track(out, "scale_y", c.effects.scale_y, 1.0f);
-            write_keyframe_track(out, "rotation_deg", c.effects.rotation_deg, 0.0f);
-            write_keyframe_track(out, "brightness", c.effects.brightness, 0.0f);
-            write_keyframe_track(out, "contrast", c.effects.contrast, 1.0f);
-            write_keyframe_track(out, "saturation", c.effects.saturation, 1.0f);
-            write_keyframe_track(out, "opacity", c.effects.opacity, 1.0f);
-            write_keyframe_track(out, "blur_strength", c.effects.blur_strength, 0.0f);
-            write_keyframe_track(out, "vignette_strength", c.effects.vignette_strength, 0.0f);
-            write_keyframe_track(out, "vignette_radius", c.effects.vignette_radius, 0.68f);
-            write_keyframe_track(out, "crop_left", c.effects.crop_left, 0.0f);
-            write_keyframe_track(out, "crop_right", c.effects.crop_right, 0.0f);
-            write_keyframe_track(out, "crop_top", c.effects.crop_top, 0.0f);
-            write_keyframe_track(out, "crop_bottom", c.effects.crop_bottom, 0.0f);
-            write_keyframe_track(out, "crop_feather", c.effects.crop_feather, 0.0f);
-            write_keyframe_track(out, "speed", c.effects.speed, 1.0f);
-            write_keyframe_track(out, "chroma_similarity", c.effects.chroma_similarity, 0.40f);
-            write_keyframe_track(out, "chroma_smoothness", c.effects.chroma_smoothness, 0.10f);
-            write_keyframe_track(out, "chroma_spill", c.effects.chroma_spill, 0.50f);
         }
+    };
+
+    // Write active/main timeline tracks (backward compatible with existing .splice files)
+    const TimelineSequence* main_seq = project.find_sequence(project.main_timeline_id);
+    if (main_seq) {
+        out << "MAINSEQ|" << main_seq->id << '|'
+            << escape_field(main_seq->name) << '|'
+            << main_seq->folder_id << '\n';
+    }
+    const std::vector<Track>& main_tracks =
+        (project.active_timeline_id == project.main_timeline_id || !main_seq)
+            ? project.tracks
+            : main_seq->tracks;
+    write_track_list(main_tracks);
+
+    // Write all additional nested / compound timelines
+    for (const auto& seq : project.sequences) {
+        if (seq.id == project.main_timeline_id) continue;
+        out << "SEQ|" << seq.id << '|'
+            << escape_field(seq.name) << '|'
+            << seq.folder_id << '\n';
+        const std::vector<Track>& seq_tracks =
+            (seq.id == project.active_timeline_id) ? project.tracks : seq.tracks;
+        write_track_list(seq_tracks);
     }
 
     return true;
@@ -223,6 +250,9 @@ bool load_project(const std::string& path, Project& out_project, std::string* ou
 
     Project proj{};
     std::string line;
+    std::vector<Track>* target_tracks = &proj.tracks;
+    std::string loaded_main_name = "Timeline";
+    FolderId loaded_main_folder = 0;
     bool header_ok = false;
 
     while (std::getline(in, line)) {
@@ -273,6 +303,18 @@ bool load_project(const std::string& path, Project& out_project, std::string* ou
             fd.parent_id = std::stoull(f[3]);
             fd.color_rgba = static_cast<uint32_t>(std::stoul(f[4]));
             proj.media_folders.push_back(std::move(fd));
+        } else if (f[0] == "MAINSEQ" && f.size() >= 4) {
+            proj.main_timeline_id = std::stoull(f[1]);
+            loaded_main_name = unescape_field(f[2]);
+            loaded_main_folder = std::stoull(f[3]);
+            target_tracks = &proj.tracks;
+        } else if (f[0] == "SEQ" && f.size() >= 4) {
+            TimelineSequence seq{};
+            seq.id = std::stoull(f[1]);
+            seq.name = unescape_field(f[2]);
+            seq.folder_id = std::stoull(f[3]);
+            proj.sequences.push_back(std::move(seq));
+            target_tracks = &proj.sequences.back().tracks;
         } else if (f[0] == "TRACK" && f.size() >= 9) {
             Track t{};
             t.id = std::stoull(f[1]);
@@ -285,8 +327,8 @@ bool load_project(const std::string& path, Project& out_project, std::string* ou
             t.opacity = std::stof(f[8]);
             if (f.size() >= 10) t.volume = std::stof(f[9]);
             if (f.size() >= 11) t.solo = (f[10] != "0");
-            proj.tracks.push_back(std::move(t));
-        } else if (f[0] == "CLIP" && f.size() >= 9 && !proj.tracks.empty()) {
+            target_tracks->push_back(std::move(t));
+        } else if (f[0] == "CLIP" && f.size() >= 9 && !target_tracks->empty()) {
             Clip c{};
             c.id = std::stoull(f[1]);
             c.media_id = std::stoull(f[2]);
@@ -300,11 +342,11 @@ bool load_project(const std::string& path, Project& out_project, std::string* ou
             if (f.size() >= 10) c.audio_stream_index = std::stoi(f[9]);
             if (f.size() >= 11) c.fade_in = std::stod(f[10]);
             if (f.size() >= 12) c.fade_out = std::stod(f[11]);
-            proj.tracks.back().clips.push_back(std::move(c));
+            target_tracks->back().clips.push_back(std::move(c));
         } else if (f[0] == "CLIPEXT" && f.size() >= 25 &&
-                   !proj.tracks.empty() && !proj.tracks.back().clips.empty()) {
-            auto& c = proj.tracks.back().clips.back();
-            c.kind = static_cast<ClipKind>(std::clamp(std::stoi(f[1]), 0, 4));
+                   !target_tracks->empty() && !target_tracks->back().clips.empty()) {
+            auto& c = target_tracks->back().clips.back();
+            c.kind = static_cast<ClipKind>(std::clamp(std::stoi(f[1]), 0, 5));
             c.text_props.text = unescape_field(f[2]);
             c.text_props.subtitle = unescape_field(f[3]);
             c.text_props.font_name = unescape_field(f[4]);
@@ -344,15 +386,19 @@ bool load_project(const std::string& path, Project& out_project, std::string* ou
             if (f.size() >= 42) {
                 c.volume = std::max(0.0f, std::stof(f[41]));
             }
+            if (f.size() >= 43) {
+                const TimelineId ctid = std::stoull(f[42]);
+                if (ctid != 0) c.compound_timeline_id = ctid;
+            }
         } else if (f[0] == "KFTRACK" && f.size() >= 3 &&
-                   !proj.tracks.empty() && !proj.tracks.back().clips.empty()) {
-            auto& c = proj.tracks.back().clips.back();
+                   !target_tracks->empty() && !target_tracks->back().clips.empty()) {
+            auto& c = target_tracks->back().clips.back();
             if (auto* kt = c.effects.param_by_name(f[1])) {
                 kt->set_default(std::stof(f[2]));
             }
         } else if (f[0] == "KF" && f.size() >= 9 &&
-                   !proj.tracks.empty() && !proj.tracks.back().clips.empty()) {
-            auto& c = proj.tracks.back().clips.back();
+                   !target_tracks->empty() && !target_tracks->back().clips.empty()) {
+            auto& c = target_tracks->back().clips.back();
             if (auto* kt = c.effects.param_by_name(f[1])) {
                 Keyframe<float> kf{};
                 kf.time = std::stod(f[2]);
@@ -373,6 +419,13 @@ bool load_project(const std::string& path, Project& out_project, std::string* ou
     }
 
     proj.renumber_default_tracks();
+    proj.ensure_main_timeline();
+    if (auto* ms = proj.find_sequence(proj.main_timeline_id)) {
+        ms->name = loaded_main_name;
+        ms->folder_id = loaded_main_folder;
+        ms->tracks = proj.tracks;
+        ms->markers = proj.markers;
+    }
     out_project = std::move(proj);
     return true;
 }

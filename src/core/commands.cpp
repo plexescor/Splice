@@ -915,4 +915,36 @@ void MediaBinSnapshotCommand::undo(Project& project) {
     project.media_folders = before_folders_;
 }
 
+// ---------------------------------------------------------------------------
+// CompoundSnapshotCommand
+// ---------------------------------------------------------------------------
+
+CompoundSnapshotCommand::CompoundSnapshotCommand(std::string label,
+                                                 std::vector<Track> before_tracks,
+                                                 std::vector<TimelineMarker> before_markers,
+                                                 std::vector<TimelineSequence> before_sequences,
+                                                 std::vector<Track> after_tracks,
+                                                 std::vector<TimelineMarker> after_markers,
+                                                 std::vector<TimelineSequence> after_sequences)
+    : label_(std::move(label)),
+      before_tracks_(std::move(before_tracks)),
+      before_markers_(std::move(before_markers)),
+      before_sequences_(std::move(before_sequences)),
+      after_tracks_(std::move(after_tracks)),
+      after_markers_(std::move(after_markers)),
+      after_sequences_(std::move(after_sequences)) {}
+
+bool CompoundSnapshotCommand::execute(Project& project) {
+    project.tracks = after_tracks_;
+    project.markers = after_markers_;
+    project.sequences = after_sequences_;
+    return true;
+}
+
+void CompoundSnapshotCommand::undo(Project& project) {
+    project.tracks = before_tracks_;
+    project.markers = before_markers_;
+    project.sequences = before_sequences_;
+}
+
 } // namespace splice::core

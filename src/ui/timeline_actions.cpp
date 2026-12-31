@@ -442,6 +442,234 @@ bool action_close_all_gaps(core::Project& project, core::CommandStack& commands,
     return ok;
 }
 
+bool action_create_compound_clip(core::Project& project, core::CommandStack& commands,
+                                 TimelineViewState& state, core::FolderId folder_id) {
+    const auto targets = detail::collect_selected_and_linked(project, state);
+    if (targets.empty()) return false;
+
+    project.ensure_main_timeline();
+    project.sync_active_to_sequence();
+
+    double min_start = 1e30;
+    double max_end = -1e30;
+    core::TrackId primary_video_tid = 0;
+    core::TrackId primary_audio_tid = 0;
+    for (const auto& tr : project.tracks) {
+        if (tr.locked) continue;
+        for (const auto& c : tr.clips) {
+            if (targets.count(c.id) == 0) continue;
+            min_start = std::min(min_start, c.timeline_start);
+            max_end = std::max(max_end, c.timeline_end());
+            if (tr.type == core::TrackType::Video && primary_video_tid == 0) primary_video_tid = tr.id;
+            if (tr.type == core::TrackType::Audio && primary_audio_tid == 0) primary_audio_tid = tr.id;
+        }
+    }
+    const core::TrackId dst_tid = (primary_video_tid != 0) ? primary_video_tid : primary_audio_tid;
+    if (dst_tid == 0 || max_end <= min_start + 1e-4) return false;
+
+    const auto before_tracks = project.tracks;
+    const auto before_markers = project.markers;
+    const auto before_sequences = project.sequences;
+
+    int cc_num = 1;
+    for (const auto& seq : project.sequences) {
+        if (seq.id != project.main_timeline_id) ++cc_num;
+    }
+    const std::string cc_name = "Compound Clip " + std::to_string(cc_num);
+    const core::TimelineId new_seq_id = project.add_sequence(cc_name, folder_id);
+    auto* new_seq = project.find_sequence(new_seq_id);
+    if (!new_seq) return false;
+
+    // Clone all tracks containing target clips into the new nested timeline, shifted to t = 0.0.
+    // Keep original ClipIds/links intact inside the new sequence so linked A/V stays linked!
+    for (const auto& tr : project.tracks) {
+        if (tr.locked) continue;
+        core::Track copy_tr = tr;
+        copy_tr.clips.clear();
+        for (const auto& c : tr.clips) {
+            if (targets.count(c.id) > 0) {
+                core::Clip cc = c;
+                cc.timeline_start = std::max(0.0, c.timeline_start - min_start);
+                copy_tr.clips.push_back(std::move(cc));
+            }
+        }
+        if (!copy_tr.clips.empty()) {
+            copy_tr.sort_clips();
+            new_seq->tracks.push_back(std::move(copy_tr));
+        }
+    }
+
+    // Remove the original clips (and their linked siblings) from the active timeline
+    for (auto& tr : project.tracks) {
+        if (tr.locked) continue;
+        std::erase_if(tr.clips, [&](const core::Clip& c) {
+            return targets.count(c.id) > 0;
+        });
+    }
+
+    // Insert ONE compound clip replacing the entire selected+linked group
+    core::Clip comp{};
+    comp.id = project.next_id();
+    comp.media_id = 0;
+    comp.track_id = dst_tid;
+    comp.label = cc_name;
+    comp.timeline_start = min_start;
+    comp.in_point = 0.0;
+    comp.out_point = max_end - min_start;
+    comp.kind = core::ClipKind::Compound;
+    comp.compound_timeline_id = new_seq_id;
+
+    if (auto* dst_tr = project.find_track(dst_tid)) {
+        dst_tr->clips.push_back(comp);
+        dst_tr->sort_clips();
+    }
+    project.sync_active_to_sequence();
+
+    state.clear_selection();
+    state.selected_clip = comp.id;
+    state.selected_clips.insert(comp.id);
+
+    return commands.execute(
+        std::make_unique<core::CompoundSnapshotCommand>(
+            "Create Compound Clip",
+            before_tracks, before_markers, before_sequences,
+            project.tracks, project.markers, project.sequences),
+        project);
+}
+
+bool action_unpack_compound_clips(core::Project& project, core::CommandStack& commands,
+                                  TimelineViewState& state) {
+    std::unordered_set<core::ClipId> selected = state.selected_clips;
+    if (state.selected_clip.has_value()) selected.insert(*state.selected_clip);
+    if (selected.empty()) return false;
+
+    struct CompoundRef {
+        core::ClipId clip_id = 0;
+        core::TrackId track_id = 0;
+        core::TimelineId seq_id = 0;
+        double timeline_start = 0.0;
+        double in_point = 0.0;
+        double out_point = 0.0;
+    };
+    std::vector<CompoundRef> to_unpack;
+    for (const auto& tr : project.tracks) {
+        if (tr.locked) continue;
+        for (const auto& c : tr.clips) {
+            if (selected.count(c.id) > 0 && c.is_compound()) {
+                to_unpack.push_back({c.id, tr.id, *c.compound_timeline_id,
+                                     c.timeline_start, c.in_point, c.out_point});
+            }
+        }
+    }
+    if (to_unpack.empty()) return false;
+
+    project.ensure_main_timeline();
+    project.sync_active_to_sequence();
+    const auto before_tracks = project.tracks;
+    const auto before_markers = project.markers;
+    const auto before_sequences = project.sequences;
+
+    std::unordered_set<core::ClipId> new_selected;
+    bool changed = false;
+
+    for (const auto& ref : to_unpack) {
+        // Guard against unpacking a sequence into itself
+        if (ref.seq_id == project.active_timeline_id) continue;
+        // Snapshot the inner sequence tracks before modifying project.tracks
+        std::vector<core::Track> inner_tracks;
+        if (const auto* seq = project.find_sequence(ref.seq_id)) {
+            inner_tracks = seq->tracks;
+        } else {
+            continue;
+        }
+
+        // Remove the compound clip itself from the active timeline
+        if (auto* parent_tr = project.find_track(ref.track_id)) {
+            std::erase_if(parent_tr->clips, [&](const core::Clip& c) {
+                return c.id == ref.clip_id;
+            });
+        }
+
+        // Map old inner clip IDs -> new IDs so A/V links inside stay intact after unpacking
+        std::unordered_map<core::ClipId, core::ClipId> old_to_new;
+        std::vector<core::ClipId> placed_ids;
+
+        for (const auto& itr : inner_tracks) {
+            if (itr.clips.empty()) continue;
+
+            // Find matching unlocked track on the active timeline (prefer original track ID if compatible)
+            core::TrackId dst_tid = 0;
+            if (auto* orig = project.find_track(itr.id);
+                orig && !orig->locked && orig->type == itr.type) {
+                dst_tid = orig->id;
+            } else {
+                for (const auto& tr : project.tracks) {
+                    if (!tr.locked && tr.type == itr.type) {
+                        dst_tid = tr.id;
+                        break;
+                    }
+                }
+            }
+            if (dst_tid == 0) {
+                const std::string tname = (itr.type == core::TrackType::Video) ? "V  Video" : "A  Audio";
+                dst_tid = project.add_track(tname, itr.type);
+            }
+
+            auto* dst_tr = project.find_track(dst_tid);
+            if (!dst_tr) continue;
+
+            for (const auto& ic : itr.clips) {
+                // Only unpack ONE layer: nested compound clips remain compound clips.
+                core::Clip nc = ic;
+                const core::ClipId old_id = ic.id;
+                nc.id = project.next_id();
+                nc.track_id = dst_tid;
+                nc.timeline_start = std::max(0.0, ref.timeline_start + (ic.timeline_start - ref.in_point));
+                old_to_new[old_id] = nc.id;
+                placed_ids.push_back(nc.id);
+                new_selected.insert(nc.id);
+                dst_tr->clips.push_back(std::move(nc));
+                changed = true;
+            }
+            dst_tr->sort_clips();
+        }
+
+        // Remap internal links among the unpacked clips
+        for (const auto nid : placed_ids) {
+            if (auto loc = project.find_clip(nid); loc.clip && loc.clip->linked_clip.has_value()) {
+                if (auto it = old_to_new.find(*loc.clip->linked_clip); it != old_to_new.end()) {
+                    loc.clip->linked_clip = it->second;
+                } else {
+                    loc.clip->linked_clip.reset();
+                }
+            }
+        }
+    }
+
+    if (!changed) {
+        project.tracks = before_tracks;
+        project.markers = before_markers;
+        project.sequences = before_sequences;
+        return false;
+    }
+
+    project.renumber_default_tracks();
+    project.sync_active_to_sequence();
+
+    state.clear_selection();
+    state.selected_clips = new_selected;
+    if (!new_selected.empty()) {
+        state.selected_clip = *new_selected.begin();
+    }
+
+    return commands.execute(
+        std::make_unique<core::CompoundSnapshotCommand>(
+            to_unpack.size() > 1 ? "Unpack Compound Clips" : "Unpack Compound Clip",
+            before_tracks, before_markers, before_sequences,
+            project.tracks, project.markers, project.sequences),
+        project);
+}
+
 bool action_ripple_trim_left(core::Project& project, core::CommandStack& commands,
                              TimelineViewState& state) {
     // Remember the start of the trimmed clip so the playhead snaps to the cut point
@@ -627,7 +855,7 @@ using detail::g_clip_clipboard;
 
 bool action_toggle_disable(core::Project& project, core::CommandStack& commands,
                            TimelineViewState& state) {
-    const auto targets = collect_selected_and_linked(project, state);
+    const auto targets = detail::collect_selected_and_linked(project, state);
     if (targets.empty()) return false;
 
     bool target_enabled = false;
@@ -663,7 +891,7 @@ bool action_toggle_disable(core::Project& project, core::CommandStack& commands,
 }
 
 bool action_copy_clips(const core::Project& project, const TimelineViewState& state) {
-    const auto targets = collect_selected_and_linked(project, state);
+    const auto targets = detail::collect_selected_and_linked(project, state);
     if (targets.empty()) return false;
 
     double min_start = 1e30;
@@ -690,7 +918,7 @@ bool action_copy_clips(const core::Project& project, const TimelineViewState& st
 bool action_cut_clips(core::Project& project, core::CommandStack& commands,
                       TimelineViewState& state) {
     if (!action_copy_clips(project, state)) return false;
-    const auto targets = collect_selected_and_linked(project, state);
+    const auto targets = detail::collect_selected_and_linked(project, state);
     auto before = project.tracks;
     bool removed = false;
     for (auto& tr : project.tracks) {
@@ -768,7 +996,7 @@ bool action_paste_clips(core::Project& project, core::CommandStack& commands,
 bool action_paste_attributes(core::Project& project, core::CommandStack& commands,
                              TimelineViewState& state) {
     if (g_clip_clipboard.empty()) return false;
-    const auto targets = collect_selected_and_linked(project, state);
+    const auto targets = detail::collect_selected_and_linked(project, state);
     if (targets.empty()) return false;
 
     const auto& src = g_clip_clipboard.front().clip;
@@ -803,7 +1031,7 @@ bool action_paste_attributes(core::Project& project, core::CommandStack& command
 
 bool action_duplicate_clips(core::Project& project, core::CommandStack& commands,
                             TimelineViewState& state) {
-    const auto targets = collect_selected_and_linked(project, state);
+    const auto targets = detail::collect_selected_and_linked(project, state);
     if (targets.empty()) return false;
 
     double max_end = 0.0;
@@ -902,6 +1130,19 @@ void handle_timeline_shortcuts(core::Project& project,
         action_delete(project, commands, state, true);
     } else if (keybinds.is_action_pressed("edit.close_all_gaps")) {
         action_close_all_gaps(project, commands, state);
+    } else if (keybinds.is_action_pressed("edit.create_compound_clip")) {
+        action_create_compound_clip(project, commands, state);
+    } else if (keybinds.is_action_pressed("edit.unpack_compound_clip")) {
+        action_unpack_compound_clips(project, commands, state);
+    } else if (keybinds.is_action_pressed("timeline.open_compound")) {
+        if (state.selected_clip.has_value()) {
+            if (const auto loc = project.find_clip(*state.selected_clip);
+                loc.clip && loc.clip->is_compound()) {
+                state.request_open_timeline_id = *loc.clip->compound_timeline_id;
+            }
+        }
+    } else if (keybinds.is_action_pressed("timeline.close_tab")) {
+        state.request_close_active_tab = true;
     } else if (keybinds.is_action_pressed("edit.toggle_insert_mode")) {
         state.insert_mode = (state.insert_mode == core::EditInsertMode::Insert)
                                 ? core::EditInsertMode::Overwrite
