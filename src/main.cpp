@@ -291,8 +291,14 @@ int run_splice_app(const std::string& media_path, int max_frames) {
     // Non-blocking background media importer (keeps UI at 60 FPS while probing
     // container metadata and extracting per-stream audio waveforms for hours of footage!)
     struct MediaImportJob {
+        struct QueuedImport {
+            std::string path;
+            bool place_on_timeline = false;
+            splice::core::FolderId target_folder_id = 0;
+        };
         bool active = false;
         bool place_on_timeline = false;
+        splice::core::FolderId target_folder_id = 0;
         std::atomic<bool> done{false};
         std::atomic<bool> ok{false};
         std::atomic<float> progress{0.0f};
@@ -302,7 +308,7 @@ int run_splice_app(const std::string& media_path, int max_frames) {
         std::string path;
         splice::core::MediaItem item{};
         std::vector<splice::media::AudioStreamInfo> audio_streams;
-        std::deque<std::pair<std::string, bool>> queue;
+        std::deque<QueuedImport> queue;
         std::thread worker;
 
         void join_if_needed() {
@@ -544,12 +550,14 @@ int run_splice_app(const std::string& media_path, int max_frames) {
 
     auto start_next_media_import = [&]() {
         if (media_import_job.active || media_import_job.queue.empty()) return;
-        const auto [path, place] = media_import_job.queue.front();
+        const auto req = media_import_job.queue.front();
         media_import_job.queue.pop_front();
         media_import_job.join_if_needed();
         media_import_job.active = true;
-        media_import_job.place_on_timeline = place;
-        media_import_job.path = path;
+        media_import_job.place_on_timeline = req.place_on_timeline;
+        media_import_job.target_folder_id = req.target_folder_id;
+        media_import_job.path = req.path;
+        const std::string& path = req.path;
         media_import_job.done.store(false);
         media_import_job.ok.store(false);
         media_import_job.progress.store(0.05f);
@@ -630,14 +638,17 @@ int run_splice_app(const std::string& media_path, int max_frames) {
 
     auto finalize_media_import = [&](splice::core::MediaItem item,
                                      const std::vector<splice::media::AudioStreamInfo>& audio_streams,
-                                     bool place_on_timeline) {
+                                     bool place_on_timeline,
+                                     splice::core::FolderId target_folder_id = 0) {
         const std::string path = item.path;
         const std::string fname = item.name;
         const double dur = item.duration;
         const bool has_v = item.has_video;
         const int vw = item.width;
         const int vh = item.height;
-        item.folder_id = active_media_folder_id;
+        item.folder_id = (target_folder_id != 0 && project.find_folder(target_folder_id) != nullptr)
+                             ? target_folder_id
+                             : active_media_folder_id;
         const auto media_id = project.add_media(std::move(item));
 
         if (place_on_timeline) {
@@ -715,14 +726,70 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                      fname, vw, vh, dur, has_v ? "Y" : "N", audio_streams.size());
     };
 
-    auto import_media_file = [&](const std::string& path, bool place_on_timeline) -> bool {
+    auto import_media_file = [&](const std::string& path, bool place_on_timeline,
+                                 splice::core::FolderId target_folder_id = 0) -> bool {
         if (path.empty() || !std::filesystem::exists(path)) {
             status_toast = "File not found: " + path;
             return false;
         }
-        media_import_job.queue.emplace_back(path, place_on_timeline);
+        const splice::core::FolderId fid =
+            (target_folder_id != 0) ? target_folder_id : active_media_folder_id;
+        media_import_job.queue.push_back({path, place_on_timeline, fid});
         start_next_media_import();
         return true;
+    };
+
+    auto is_supported_media_ext = [](const std::filesystem::path& fp) -> bool {
+        std::string ext = fp.extension().string();
+        for (char& ch : ext) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        return ext == ".mp4" || ext == ".mkv" || ext == ".mov" || ext == ".webm" ||
+               ext == ".avi" || ext == ".m4v" || ext == ".mp3" || ext == ".wav" ||
+               ext == ".flac" || ext == ".ogg" || ext == ".m4a" || ext == ".aac" ||
+               ext == ".opus" || ext == ".png" || ext == ".jpg" || ext == ".jpeg" ||
+               ext == ".webp" || ext == ".bmp" || ext == ".tif" || ext == ".tiff";
+    };
+
+    auto import_os_folder = [&](const std::string& dir_path) {
+        std::error_code ec;
+        if (!std::filesystem::is_directory(dir_path, ec)) return;
+        const auto before_m = project.media_bin;
+        const auto before_f = project.media_folders;
+        bool created_folder = false;
+        int queued_count = 0;
+
+        std::function<void(const std::filesystem::path&, splice::core::FolderId)> walk_dir =
+            [&](const std::filesystem::path& cur_dir, splice::core::FolderId parent_fid) {
+                std::string fname = cur_dir.filename().string();
+                if (fname.empty()) fname = cur_dir.string();
+                const auto new_fid = project.add_folder(fname, parent_fid, 0xFF8C6B42u);
+                created_folder = true;
+
+                std::vector<std::filesystem::directory_entry> entries;
+                for (const auto& e : std::filesystem::directory_iterator(cur_dir, ec)) {
+                    entries.push_back(e);
+                }
+                std::sort(entries.begin(), entries.end(),
+                          [](const auto& a, const auto& b) { return a.path().filename() < b.path().filename(); });
+                for (const auto& e : entries) {
+                    if (e.is_directory(ec)) {
+                        walk_dir(e.path(), new_fid);
+                    } else if (e.is_regular_file(ec) && is_supported_media_ext(e.path())) {
+                        media_import_job.queue.push_back({e.path().string(), false, new_fid});
+                        ++queued_count;
+                    }
+                }
+            };
+
+        walk_dir(std::filesystem::path(dir_path), active_media_folder_id);
+        if (created_folder) {
+            cmd_stack.execute(
+                std::make_unique<splice::core::MediaBinSnapshotCommand>(
+                    "Import Folder", before_m, before_f, project.media_bin, project.media_folders),
+                project);
+            show_media_bin = true;
+            start_next_media_import();
+            status_toast = "Imported folder (" + std::to_string(queued_count) + " media file(s) queued)";
+        }
     };
 
     auto open_import_dialog = [&]() {
@@ -2000,7 +2067,12 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                 if (in_start_screen) {
                     in_start_screen = false;
                 }
-                import_media_file(p, false);
+                std::error_code ec;
+                if (std::filesystem::is_directory(p, ec)) {
+                    import_os_folder(p);
+                } else {
+                    import_media_file(p, false);
+                }
             }
             while (pending_open_project.pop(p)) {
                 do_load_project(p);
@@ -3395,19 +3467,20 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                 }
                 ImGui::Separator();
 
-                // Collect child folders, timelines (main + compound clips), and media items inside active_media_folder_id
+                // Collect value IDs (never raw pointers!) so creating/deleting/moving folders or media
+                // mid-frame can never dangle on std::vector reallocation.
                 project.ensure_main_timeline();
-                std::vector<const splice::core::MediaFolder*> visible_folders;
+                std::vector<splice::core::FolderId> visible_folder_ids;
                 for (const auto& fd : project.media_folders) {
-                    if (fd.parent_id == active_media_folder_id) visible_folders.push_back(&fd);
+                    if (fd.parent_id == active_media_folder_id) visible_folder_ids.push_back(fd.id);
                 }
-                std::vector<const splice::core::TimelineSequence*> visible_seqs;
+                std::vector<splice::core::TimelineId> visible_seq_ids;
                 for (const auto& sq : project.sequences) {
-                    if (sq.folder_id == active_media_folder_id) visible_seqs.push_back(&sq);
+                    if (sq.folder_id == active_media_folder_id) visible_seq_ids.push_back(sq.id);
                 }
-                std::vector<const splice::core::MediaItem*> visible_media;
+                std::vector<splice::core::MediaId> visible_media_ids;
                 for (const auto& mi : project.media_bin) {
-                    if (mi.folder_id == active_media_folder_id) visible_media.push_back(&mi);
+                    if (mi.folder_id == active_media_folder_id) visible_media_ids.push_back(mi.id);
                 }
 
                 static splice::core::TimelineId ctx_seq_id = 0;
@@ -3436,7 +3509,7 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                     ImGui::EndPopup();
                 }
 
-                if (visible_folders.empty() && visible_seqs.empty() && visible_media.empty()) {
+                if (visible_folder_ids.empty() && visible_seq_ids.empty() && visible_media_ids.empty()) {
                     ImGui::TextDisabled(active_media_folder_id == 0
                                             ? "No media imported. Click Import Media, + Folder, or drop files onto the window."
                                             : "Empty folder. Drag items here or drop files onto the window.");
@@ -3454,11 +3527,13 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                         ImVec2 p1{};
                     };
                     std::vector<MediaCardRect> media_card_rects;
-                    media_card_rects.reserve(visible_media.size());
+                    media_card_rects.reserve(visible_media_ids.size());
 
                     int col = 0;
                     // Draw virtual folder cards first
-                    for (const auto* fd : visible_folders) {
+                    for (const auto fid_iter : visible_folder_ids) {
+                        const auto* fd = project.find_folder(fid_iter);
+                        if (!fd) continue;
                         if (col > 0) ImGui::SameLine(0.0f, gap);
                         ImGui::PushID(static_cast<int>(fd->id + 0x200000));
 
@@ -3584,7 +3659,9 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                     }
 
                     // Draw timeline cards (main Timeline + Compound Clip timelines)
-                    for (const auto* sq : visible_seqs) {
+                    for (const auto sid_iter : visible_seq_ids) {
+                        const auto* sq = project.find_sequence(sid_iter);
+                        if (!sq) continue;
                         if (col > 0) ImGui::SameLine(0.0f, gap);
                         ImGui::PushID(static_cast<int>(sq->id + 0x300000));
 
@@ -3712,7 +3789,9 @@ int run_splice_app(const std::string& media_path, int max_frames) {
                         col = (col + 1) % cols;
                     }
 
-                    for (const auto* mp : visible_media) {
+                    for (const auto mid_iter : visible_media_ids) {
+                        const auto* mp = project.find_media(mid_iter);
+                        if (!mp) continue;
                         const auto& m = *mp;
                         if (col > 0) ImGui::SameLine(0.0f, gap);
                         ImGui::PushID(static_cast<int>(m.id));
@@ -4418,7 +4497,8 @@ int run_splice_app(const std::string& media_path, int max_frames) {
             if (media_import_job.ok.load()) {
                 finalize_media_import(std::move(media_import_job.item),
                                       media_import_job.audio_streams,
-                                      media_import_job.place_on_timeline);
+                                      media_import_job.place_on_timeline,
+                                      media_import_job.target_folder_id);
             } else {
                 std::lock_guard<std::mutex> lk(media_import_job.mtx);
                 status_toast = media_import_job.error_text;

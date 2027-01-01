@@ -286,8 +286,11 @@ void AudioPlayer::mix_loop() {
                 }
             }
 
-            // Open, update gain, or seek active slots
-            bool needs_flush = do_seek;
+            // Open, update gain, or seek active slots.
+            // Only flush the shared SDL output stream on an actual playhead seek (`do_seek`)
+            // — never when one track crosses a cut or re-opens after a gap/[OFF] clip,
+            // otherwise it wipes buffered audio and desyncs unrelated tracks!
+            const bool needs_flush = do_seek;
             for (const auto& f : feeds) {
                 auto it = slots.find(f.track_id);
                 if (it == slots.end() ||
@@ -300,7 +303,6 @@ void AudioPlayer::mix_loop() {
                     slot->speed = std::max(0.05f, f.speed);
                     if (slot->open(f.path, f.stream_index, f.source_time, kOutSampleRate, kOutChannels)) {
                         slots[f.track_id] = std::move(slot);
-                        needs_flush = true;
                     }
                 } else {
                     it->second->gain = f.gain;
@@ -309,7 +311,6 @@ void AudioPlayer::mix_loop() {
                     if (do_seek || clip_changed) {
                         it->second->clip_id = f.clip_id;
                         it->second->seek(f.source_time);
-                        if (clip_changed) needs_flush = true;
                     }
                 }
             }
